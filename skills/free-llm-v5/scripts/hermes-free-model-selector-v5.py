@@ -3226,7 +3226,7 @@ def run(args: argparse.Namespace) -> int:
     # P1: grava catálogo auditável ANTES de qualquer seleção/alteração.
     # Anota benchmarks da Artificial Analysis (só nos modelos FREE já filtrados).
     global _AA_STATUS
-    _AA_STATUS = aa_scores.annotate(models, STATE_DIR, read_only=READ_ONLY)
+    _AA_STATUS = aa_scores.annotate(models, STATE_DIR)
     logging.info(
         "Artificial Analysis: %s | origem=%s | %d/%d modelos free com benchmark",
         "ATIVO" if _AA_STATUS["used"] else "INATIVO (heurística)",
