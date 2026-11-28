@@ -100,8 +100,10 @@ def _fetch(api_key: str, timeout: int = 30) -> List[Dict[str, Any]]:
     return data
 
 
-def load_entries(cache_file: Path, api_key: Optional[str]) -> Tuple[List[Dict[str, Any]], str]:
-    """Retorna (entradas, origem). origem: 'api' | 'cache' | 'cache-velho' | motivo de falha."""
+def load_entries(cache_file: Path, api_key: Optional[str],
+                 read_only: bool = False) -> Tuple[List[Dict[str, Any]], str]:
+    """Retorna (entradas, origem). origem: 'api' | 'cache' | 'cache-velho' | motivo de falha.
+    read_only (R9, --dry-run): baixa da API se preciso, mas não grava o cache."""
     cached = None
     if cache_file.exists():
         try:
@@ -122,8 +124,9 @@ def load_entries(cache_file: Path, api_key: Optional[str]) -> Tuple[List[Dict[st
         if cached and age < STALE_MAX_S:
             return cached["data"], f"cache-velho (API falhou: {exc})"
         return [], f"API da AA falhou: {exc}"
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    cache_file.write_text(json.dumps({"fetched_at": time.time(), "data": data}), encoding="utf-8")
+    if not read_only:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps({"fetched_at": time.time(), "data": data}), encoding="utf-8")
     return data, "api"
 
 
@@ -160,11 +163,12 @@ def build_index(entries: List[Dict[str, Any]]) -> Tuple[Dict[str, Dict[str, Any]
     return index, maxes
 
 
-def annotate(models: List[Dict[str, Any]], state_dir: Path) -> Dict[str, Any]:
+def annotate(models: List[Dict[str, Any]], state_dir: Path,
+             read_only: bool = False) -> Dict[str, Any]:
     """Grava m['_aa'] = {intel, coding, agentic (0-100 normalizados), aa_name} nos modelos
     com benchmark na AA. Retorna status para log/relatório."""
     api_key = os.environ.get("ARTIFICIAL_ANALYSIS_API_KEY", "").strip() or None
-    entries, origin = load_entries(state_dir / "aa_cache.json", api_key)
+    entries, origin = load_entries(state_dir / "aa_cache.json", api_key, read_only=read_only)
     if not entries:
         return {"used": False, "origin": origin, "matched": 0, "total": len(models)}
 

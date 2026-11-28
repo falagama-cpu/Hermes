@@ -94,12 +94,34 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import aa_scores  # noqa: E402  ranking por benchmarks da Artificial Analysis
+import benchlm_scores  # noqa: E402  segunda fonte de benchmark (BenchLM.ai, CC BY-NC)
 
 # Peso do benchmark AA no score quando o modelo tem dados na AA (0-1).
 AA_WEIGHT = float(os.environ.get("HERMES_AA_WEIGHT", "0.85"))
 # Modelos SEM benchmark na AA perdem estes pontos (dado medido > heurística).
 AA_MISSING_PENALTY = float(os.environ.get("HERMES_AA_MISSING_PENALTY", "10"))
 _AA_STATUS: Dict[str, Any] = {"used": False}
+# Trava de auditoria: sem benchmark da AA atual (API ou cache < 24h) e com cobertura
+# mínima do pool, a escolha não é auditável — o seletor NÃO grava config e sai com
+# EXIT_AUDIT_BLOCKED (o cron entrega o alerta no failure_deliver).
+AUDIT_FRESH_ORIGINS = ("api", "cache")
+AUDIT_MIN_MATCHED = 5
+EXIT_AUDIT_BLOCKED = 4
+
+
+class AuditBlocked(RuntimeError):
+    """Seleção sem dados de benchmark auditáveis; nada foi gravado."""
+
+
+def audit_gate(status: Dict[str, Any]) -> Optional[str]:
+    """Motivo do bloqueio, ou None se a escolha é auditável."""
+    origin = str(status.get("origin") or "")
+    if origin not in AUDIT_FRESH_ORIGINS:
+        return f"dados da Artificial Analysis indisponíveis ou velhos (origem={origin})"
+    if int(status.get("matched") or 0) < AUDIT_MIN_MATCHED:
+        return (f"só {status.get('matched')}/{status.get('total')} modelos do pool com "
+                f"benchmark (mínimo {AUDIT_MIN_MATCHED})")
+    return None
 
 
 try:
@@ -3183,6 +3205,7 @@ def serialize_model(
         "fallback_profile": model.get("_fallback_profile"),
         "fallback_label": model.get("_fallback_label"),
         "legacy_untested": bool(model.get("_legacy_untested")),  # V5.2.3
+        "aa": model.get("_aa"),
     }
 
 
@@ -3250,13 +3273,34 @@ def run(args: argparse.Namespace) -> int:
     # P1: grava catálogo auditável ANTES de qualquer seleção/alteração.
     # Anota benchmarks da Artificial Analysis (só nos modelos FREE já filtrados).
     global _AA_STATUS
-    _AA_STATUS = aa_scores.annotate(models, STATE_DIR)
+    _AA_STATUS = aa_scores.annotate(models, STATE_DIR, read_only=READ_ONLY)
     logging.info(
         "Artificial Analysis: %s | origem=%s | %d/%d modelos free com benchmark",
         "ATIVO" if _AA_STATUS["used"] else "INATIVO (heurística)",
         _AA_STATUS["origin"], _AA_STATUS["matched"], _AA_STATUS["total"],
     )
+    # BenchLM complementa a AA (opcional: falha não bloqueia). A auditoria passa a
+    # contar a cobertura somada; a origem exigida continua sendo a da AA.
+    blm = benchlm_scores.annotate(models, STATE_DIR, read_only=READ_ONLY)
+    union = sum(1 for m in models if m.get("_aa"))
+    logging.info(
+        "BenchLM: %s | origem=%s | %d/%d com nota (%d sem AA) | cobertura somada %d/%d | %s",
+        "ATIVO" if blm["used"] else "INATIVO", blm["origin"], blm["matched"],
+        _AA_STATUS["total"], blm["added"], union, _AA_STATUS["total"],
+        blm.get("attribution") or "",
+    )
+    _AA_STATUS = {**_AA_STATUS, "aa_matched": _AA_STATUS["matched"], "matched": union,
+                  "used": union > 0, "benchlm": blm}
     write_catalog(models)
+    blocked_reason = audit_gate(_AA_STATUS)
+    if blocked_reason and not args.dry_run:
+        raise AuditBlocked(blocked_reason)
+    if blocked_reason:
+        logging.warning("AUDITORIA: %s — numa execução real a seleção seria BLOQUEADA.",
+                        blocked_reason)
+    else:
+        logging.info("AUDITORIA: OK (origem=%s, %d/%d com benchmark).",
+                     _AA_STATUS["origin"], _AA_STATUS["matched"], _AA_STATUS["total"])
 
     # -------------------------------------------------------------------------
     # PRIMEIRA SELEÇÃO
@@ -3613,6 +3657,15 @@ def run(args: argparse.Namespace) -> int:
         final_moa_refs,
     )
 
+    not_free_reason = free_gate(args.skip_probe, final_main, final_moa,
+                                *final_fallbacks, *final_moa_refs)
+    if not_free_reason and not args.dry_run:
+        raise AuditBlocked(f"filtro free: {not_free_reason}")
+    if not_free_reason:
+        logging.warning("FILTRO FREE: %s — numa execução real seria BLOQUEADO.", not_free_reason)
+    else:
+        logging.info("FILTRO FREE: OK — todos os modelos escolhidos são free e responderam.")
+
     print_selection(
         "SELEÇÃO FINAL",
         final_main,
@@ -3731,6 +3784,10 @@ def run(args: argparse.Namespace) -> int:
     entry = {
         "timestamp": timestamp,
         "dry_run": args.dry_run,
+        "audit": {k: _AA_STATUS.get(k) for k in ("origin", "aa_matched", "matched", "total",
+                                                   "dataset")}
+                 | {"benchlm": {k: (_AA_STATUS.get("benchlm") or {}).get(k)
+                                for k in ("origin", "matched", "added", "generatedAt")}},
         "sources_seen": sorted(
             {
                 model["_source"]
@@ -3897,6 +3954,25 @@ def _resolve_key(model: Dict[str, Any]) -> Optional[str]:
 # Google free tier = ~20 req/dia por modelo: o warm-up reaproveita o probe da
 # mesma execução em vez de gastar outra requisição da cota.
 _PROBE_CACHE: Dict[str, Dict[str, Any]] = {}
+# Modelos que responderam ao probe NESTA execução (free_gate exige isso de cada escrita).
+_PROBE_PASSED: Set[str] = set()
+
+
+def free_gate(skip_probe: bool, *models: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Última verificação antes de gravar: todo modelo escrito no config precisa ter
+    regra de free conhecida E ter respondido ao probe nesta execução (o probe é o
+    que detecta pago: Google 429 'limit: 0', Cloudflare 5035). Motivo ou None."""
+    if skip_probe:
+        return "--skip-probe: sem probe não há como confirmar que os modelos são free"
+    for m in models:
+        if not m:
+            continue
+        mid = m["_model_id"]
+        if _free_reason(m) == "unknown":
+            return f"{mid}: fonte sem regra de free ({m.get('_source')})"
+        if mid not in _PROBE_PASSED:
+            return f"{mid}: não passou no probe nesta execução (free não confirmado)"
+    return None
 
 # V5.2.2 (R9): reprovações desta rodada (modelo, fonte, motivo) para o relatório.
 _PROBE_REJECTIONS: List[Dict[str, Any]] = []
@@ -4196,6 +4272,8 @@ def probe_ok(model: Optional[Dict[str, Any]]) -> bool:
             "model": model.get("_model_id"), "source": model.get("_source"),
             "reason": res.get("reason") or f"HTTP {res.get('http_status')}",
         })
+    else:
+        _PROBE_PASSED.add(model["_model_id"])
     # Cota diária gasta não é falha do modelo: não acumula rumo à quarentena.
     if not res.get("quota_exhausted"):
         record_reliability(_REL, model, ok=ok, latency_ms=res.get("latency_ms"))
@@ -4612,6 +4690,9 @@ def main() -> int:
         if READ_ONLY:
             print_dry_run_report({}, None, aborted=str(exc))
         return EXIT_SELECTION_ABORTED
+    except AuditBlocked as exc:
+        logging.error("BLOQUEADO SEM AUDITORIA: %s. config.yaml NÃO foi alterado.", exc)
+        return EXIT_AUDIT_BLOCKED
     except Exception as exc:
         logging.exception(
             "ERRO FATAL: %s",
