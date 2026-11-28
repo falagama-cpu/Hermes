@@ -5,8 +5,8 @@ filtrado (só modelos gratuitos). Aqui só anotamos cada modelo com os índices 
 pela AA para que o score de cada papel use dados de benchmark em vez de heurística
 por palavras-chave.
 
-- API: GET https://artificialanalysis.ai/api/v2/data/llms/models, header x-api-key.
-  Chave grátis (1000 req/dia) em ARTIFICIAL_ANALYSIS_API_KEY no .env do perfil.
+- API: GET https://artificialanalysis.ai/api/v2/language/models/free (paginada), header x-api-key.
+  Chave grátis (100 req/dia) em ARTIFICIAL_ANALYSIS_API_KEY no .env do perfil.
 - Cache em model-selector/aa_cache.json (TTL 24h; se a API falhar usa cache até 30 dias).
 - Sem chave/sem dados: annotate() devolve status explicativo e o seletor cai na
   heurística antiga (o cron não quebra).
@@ -25,7 +25,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-API_URL = "https://artificialanalysis.ai/api/v2/data/llms/models"
+# /api/v2/data/llms/models devolve 410 desde 04/11/2026 (migrate-v2-data).
+API_URL = "https://artificialanalysis.ai/api/v2/language/models/free"
+MAX_PAGES = 10
 CACHE_TTL_S = 24 * 3600
 STALE_MAX_S = 30 * 24 * 3600
 INDEX_KEYS = {
@@ -80,13 +82,21 @@ def _num(entry: Dict[str, Any], key: str) -> Optional[float]:
 
 
 def _fetch(api_key: str, timeout: int = 30) -> List[Dict[str, Any]]:
-    req = urllib.request.Request(API_URL, headers={"x-api-key": api_key,
-                                                   "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        body = json.loads(r.read().decode())
-    data = body.get("data") if isinstance(body, dict) else body
-    if not isinstance(data, list) or not data:
-        raise ValueError("resposta da AA sem lista 'data'")
+    # Endpoint free é paginado (200/página); cada página conta 1 req na cota de 100/dia.
+    data: List[Dict[str, Any]] = []
+    for page in range(1, MAX_PAGES + 1):
+        req = urllib.request.Request(f"{API_URL}?page={page}",
+                                     headers={"x-api-key": api_key, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = json.loads(r.read().decode())
+        chunk = body.get("data") if isinstance(body, dict) else body
+        if not isinstance(chunk, list):
+            raise ValueError("resposta da AA sem lista 'data'")
+        data.extend(chunk)
+        if not (body.get("pagination") or {}).get("has_more"):
+            break
+    if not data:
+        raise ValueError("resposta da AA sem modelos")
     return data
 
 

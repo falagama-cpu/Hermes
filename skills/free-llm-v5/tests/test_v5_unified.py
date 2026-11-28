@@ -258,6 +258,59 @@ class T4Invariants(Base):
         self.assertEqual(p, before)
 
 
+class T8V524Corrections(Base):
+    """Regressões B1-B4 da rodada LIVE V5.2.3."""
+
+    def test_b1_accepts_length_when_usage_proves_generated_tokens(self):
+        model = {"_model_id": "gemini-thinking"}
+        response = {
+            "choices": [{"finish_reason": "length"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 0, "total_tokens": 15},
+        }
+        self.assertTrue(self.sel.validate_chat_completion(response, model))
+
+    def test_b2_empty_refs_clear_stale_config_references(self):
+        config = {
+            "moa": {
+                "reference_models": [{"model": "stale-ref", "provider": "old"}],
+                "presets": {"default": {"reference_models": [{"model": "stale-ref", "provider": "old"}]}},
+            }
+        }
+        result = self.sel.apply_config(config, self.pool()[0], None, [], moa_refs=[])
+        self.assertEqual(result["moa"]["reference_models"], [])
+        self.assertEqual(result["moa"]["presets"]["default"]["reference_models"], [])
+
+    def test_b3_logs_when_final_moa_reference_list_is_empty(self):
+        previous_disable = logging.root.manager.disable
+        logging.disable(logging.NOTSET)
+        try:
+            with self.assertLogs(level="WARNING") as logs:
+                self.sel.warn_empty_moa_references()
+        finally:
+            logging.disable(previous_disable)
+        self.assertEqual(logs.output, [
+            "WARNING:root:MOA REFERENCE MODELS: lista final vazia; não preservando referências antigas."
+        ])
+
+    def test_b4_rejected_families_are_not_reselected_as_moa_references(self):
+        s = self.sel
+        models = self.pool()
+        main = s.choose_main(models)
+        moa = s.choose_moa(models, {main["_family"]}, {main["_source"]})
+        baseline = s.choose_moa_references(
+            models, {main["_family"], moa["_family"]}, {main["_source"], moa["_source"]}, count=1
+        )
+        self.assertEqual(len(baseline), 1)
+        s._ROUND_REJECTED_FAMILIES = {baseline[0]["_family"]}
+        try:
+            selected = s.choose_moa_references(
+                models, {main["_family"], moa["_family"]}, {main["_source"], moa["_source"]}, count=2
+            )
+        finally:
+            s._ROUND_REJECTED_FAMILIES = set()
+        self.assertNotIn(baseline[0]["_family"], {m["_family"] for m in selected})
+
+
 class T7GoogleProbe(Base):
     """Bug herdado da V4 (achado A14): 429 do Google aprovava o probe (ok=True) e um
     MAIN fora do free tier ('limit: 0') era gravado no config.yaml."""

@@ -880,6 +880,28 @@ def _score_role_raw(model: Dict[str, Any], role: str) -> float:
 
 # Tracker de confiabilidade ativo durante a seleção (setado no run()). O score
 # final = score por habilidade/contexto MENOS a penalidade por latência/falhas.
+# Flag global para evitar múltiplos avisos de referências vazias na mesma rodada
+_MOA_REFS_WARNED: bool = False
+
+
+def warn_empty_moa_references(count: int) -> None:
+    """Emite aviso quando poucos ou nenhum reference model foi encontrado.
+
+    Apenas avisa uma vez por rodada (flag _MOA_REFS_WARNED).
+    """
+    global _MOA_REFS_WARNED
+    if _MOA_REFS_WARNED:
+        return
+    if count < MOA_REFERENCE_COUNT:
+        logging.warning(
+            "MoA: apenas %d/%d reference models encontrados "
+            "(pool insuficiente após MAIN/MOA/fallbacks)."
+            " Considere aumentar MOA_REFERENCE_COUNT ou verificar fontes adicionais.",
+            count, MOA_REFERENCE_COUNT
+        )
+    _MOA_REFS_WARNED = True
+
+
 _REL: Dict[str, Any] = {}
 
 
@@ -3175,6 +3197,8 @@ def run(args: argparse.Namespace) -> int:
     _PROBE_REJECTIONS.clear()
     _ROUND_REJECTED_FAMILIES.clear()
     _LEGACY_FALLBACKS.clear()
+    global _MOA_REFS_WARNED
+    _MOA_REFS_WARNED = False
     setup_logging(args.verbose)
     load_dotenv(ENV_FILE)
 
@@ -3611,6 +3635,9 @@ def run(args: argparse.Namespace) -> int:
         # apply_config preserva as refs antigas: R3 remove as que repetem outro papel.
         kept = filter_preserved_refs(new_config, models, set(_ROUND_REJECTED_FAMILIES))
         logging.warning("MoA: nenhuma ref nova; %d ref(s) preservada(s) exclusiva(s).", kept)
+        warn_empty_moa_references(kept)
+    else:
+        warn_empty_moa_references(len(final_moa_refs))
     # R3: invariante sobre o que SERIA gravado (MAIN/MOA/REF/FB).
     assert_role_exclusivity(new_config, models)
 
