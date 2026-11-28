@@ -50,8 +50,11 @@ spec = importlib.util.spec_from_file_location("selector_b1", SCRIPT)
 sel = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sel)  # executa o módulo (carrega _REL, probe_ok, warmup_model)
 
+# V5.2.2 (R2): HTTP 200 só aprova com chat.completion de verdade (choice com message).
+OK_BODY = b'{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}'
+
 class _Resp:
-    def __init__(self, code=200, body=b'{"choices":[{}]}'):
+    def __init__(self, code=200, body=OK_BODY):
         self.status = code; self._b = body
     def read(self, n=None):
         d = self._b if n is None else self._b[:n]
@@ -75,7 +78,7 @@ def fake_urlopen(req, timeout=None):
     else: key = "nous"
     s = SCEN.get(key, "200")
     if s == "200":
-        return _Resp(200, b'{"choices":[{}]}')
+        return _Resp(200, OK_BODY)
     if s == "429_up":
         raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, io.BytesIO(b'{"error":"upstream capacity"}'))
     if s == "429_4006":
@@ -84,7 +87,7 @@ def fake_urlopen(req, timeout=None):
         raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, io.BytesIO(b'{"error":"unauthorized"}'))
     if s == "503":
         raise urllib.error.HTTPError(url, 503, "Upstream", {}, io.BytesIO(b'{"error":"overloaded"}'))
-    return _Resp(200, b'{"choices":[{}]}')
+    return _Resp(200, OK_BODY)
 
 def _patch():
     import urllib.request as _ureq
