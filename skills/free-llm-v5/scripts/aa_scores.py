@@ -5,8 +5,8 @@ filtrado (só modelos gratuitos). Aqui só anotamos cada modelo com os índices 
 pela AA para que o score de cada papel use dados de benchmark em vez de heurística
 por palavras-chave.
 
-- API: GET https://artificialanalysis.ai/api/v2/data/llms/models, header x-api-key.
-  Chave grátis (1000 req/dia) em ARTIFICIAL_ANALYSIS_API_KEY no .env do perfil.
+- API: GET https://artificialanalysis.ai/api/v2/language/models/free (paginada), header x-api-key.
+  Chave grátis (100 req/dia) em ARTIFICIAL_ANALYSIS_API_KEY no .env do perfil.
 - Cache em model-selector/aa_cache.json (TTL 24h; se a API falhar usa cache até 30 dias).
 - Sem chave/sem dados: annotate() devolve status explicativo e o seletor cai na
   heurística antiga (o cron não quebra).
@@ -25,7 +25,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-API_URL = "https://artificialanalysis.ai/api/v2/data/llms/models"
+# /api/v2/data/llms/models devolve 410 desde 04/11/2026 (migrate-v2-data).
+API_URL = "https://artificialanalysis.ai/api/v2/language/models/free"
+MAX_PAGES = 10
 CACHE_TTL_S = 24 * 3600
 STALE_MAX_S = 30 * 24 * 3600
 INDEX_KEYS = {
@@ -80,18 +82,28 @@ def _num(entry: Dict[str, Any], key: str) -> Optional[float]:
 
 
 def _fetch(api_key: str, timeout: int = 30) -> List[Dict[str, Any]]:
-    req = urllib.request.Request(API_URL, headers={"x-api-key": api_key,
-                                                   "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        body = json.loads(r.read().decode())
-    data = body.get("data") if isinstance(body, dict) else body
-    if not isinstance(data, list) or not data:
-        raise ValueError("resposta da AA sem lista 'data'")
+    # Endpoint free é paginado (200/página); cada página conta 1 req na cota de 100/dia.
+    data: List[Dict[str, Any]] = []
+    for page in range(1, MAX_PAGES + 1):
+        req = urllib.request.Request(f"{API_URL}?page={page}",
+                                     headers={"x-api-key": api_key, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = json.loads(r.read().decode())
+        chunk = body.get("data") if isinstance(body, dict) else body
+        if not isinstance(chunk, list):
+            raise ValueError("resposta da AA sem lista 'data'")
+        data.extend(chunk)
+        if not (body.get("pagination") or {}).get("has_more"):
+            break
+    if not data:
+        raise ValueError("resposta da AA sem modelos")
     return data
 
 
-def load_entries(cache_file: Path, api_key: Optional[str]) -> Tuple[List[Dict[str, Any]], str]:
-    """Retorna (entradas, origem). origem: 'api' | 'cache' | 'cache-velho' | motivo de falha."""
+def load_entries(cache_file: Path, api_key: Optional[str],
+                 read_only: bool = False) -> Tuple[List[Dict[str, Any]], str]:
+    """Retorna (entradas, origem). origem: 'api' | 'cache' | 'cache-velho' | motivo de falha.
+    read_only (R9, --dry-run): baixa da API se preciso, mas não grava o cache."""
     cached = None
     if cache_file.exists():
         try:
@@ -112,8 +124,9 @@ def load_entries(cache_file: Path, api_key: Optional[str]) -> Tuple[List[Dict[st
         if cached and age < STALE_MAX_S:
             return cached["data"], f"cache-velho (API falhou: {exc})"
         return [], f"API da AA falhou: {exc}"
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    cache_file.write_text(json.dumps({"fetched_at": time.time(), "data": data}), encoding="utf-8")
+    if not read_only:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps({"fetched_at": time.time(), "data": data}), encoding="utf-8")
     return data, "api"
 
 
@@ -150,11 +163,12 @@ def build_index(entries: List[Dict[str, Any]]) -> Tuple[Dict[str, Dict[str, Any]
     return index, maxes
 
 
-def annotate(models: List[Dict[str, Any]], state_dir: Path) -> Dict[str, Any]:
+def annotate(models: List[Dict[str, Any]], state_dir: Path,
+             read_only: bool = False) -> Dict[str, Any]:
     """Grava m['_aa'] = {intel, coding, agentic (0-100 normalizados), aa_name} nos modelos
     com benchmark na AA. Retorna status para log/relatório."""
     api_key = os.environ.get("ARTIFICIAL_ANALYSIS_API_KEY", "").strip() or None
-    entries, origin = load_entries(state_dir / "aa_cache.json", api_key)
+    entries, origin = load_entries(state_dir / "aa_cache.json", api_key, read_only=read_only)
     if not entries:
         return {"used": False, "origin": origin, "matched": 0, "total": len(models)}
 

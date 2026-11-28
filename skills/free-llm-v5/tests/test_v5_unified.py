@@ -117,7 +117,8 @@ class T1Standalone(Base):
         """Arquivo único: carrega numa pasta que NÃO tem o seletor V4."""
         d = Path(tempfile.mkdtemp(prefix="t_v5_alone_"))
         try:
-            for f in ("hermes-free-model-selector-v5.py", "aa_scores.py", "nvidia_official_free.py"):
+            for f in ("hermes-free-model-selector-v5.py", "aa_scores.py", "benchlm_scores.py",
+                      "nvidia_official_free.py"):
                 shutil.copy(SCRIPTS / f, d / f)
             self.assertFalse(list(d.glob("*v4*")))
             mod = load_selector(self.home, src_dir=d, name="sel_v5_alone")
@@ -431,6 +432,180 @@ class T6Wrapper(unittest.TestCase):
         self.assertEqual(rc, 3, out)
         self.assertIn("state.json não foi atualizado", out)
         shutil.rmtree(home, ignore_errors=True)
+
+    def test_audit_block_is_reported(self):
+        rc, out, home = self.run_wrapper("raise SystemExit(4)\n")
+        self.assertEqual(rc, 4, out)
+        self.assertIn("BLOQUEADO", out)
+        self.assertIn("config NÃO alterado", out)
+        shutil.rmtree(home, ignore_errors=True)
+
+
+class T7AuditGate(Base):
+    """Sem benchmark AA atual a seleção não é auditável: trava antes de gravar config."""
+
+    def run_main(self, status, *argv):
+        from unittest import mock
+        cfg = self.home / "config.yaml"
+        cfg.write_text("model:\n  default: antes\n  provider: p\n", encoding="utf-8")
+        with mock.patch.object(self.sel, "collect_models", return_value=self.pool()), \
+             mock.patch.object(self.sel.aa_scores, "annotate", return_value=status), \
+             mock.patch.object(self.sel.benchlm_scores, "annotate",
+                               return_value={"used": False, "origin": "teste", "matched": 0,
+                                             "added": 0}), \
+             mock.patch.object(sys, "argv", ["sel", *argv]):
+            rc = self.sel.main()
+        return rc, cfg.read_text(encoding="utf-8")
+
+    def test_stale_cache_blocks_without_writing(self):
+        status = {"used": True, "origin": "cache-velho (API falhou: HTTP Error 410: Gone)",
+                  "matched": 14, "total": 57}
+        rc, cfg = self.run_main(status, "--force", "--no-restart")
+        self.assertEqual(rc, self.sel.EXIT_AUDIT_BLOCKED)
+        self.assertIn("default: antes", cfg)
+
+    def test_missing_key_blocks(self):
+        status = {"used": False, "origin": "sem ARTIFICIAL_ANALYSIS_API_KEY no .env",
+                  "matched": 0, "total": 57}
+        rc, cfg = self.run_main(status, "--force", "--no-restart")
+        self.assertEqual(rc, self.sel.EXIT_AUDIT_BLOCKED)
+        self.assertIn("default: antes", cfg)
+
+    def test_gate_verdicts(self):
+        g = self.sel.audit_gate
+        self.assertIsNone(g({"origin": "api", "matched": 20, "total": 57}))
+        self.assertIsNone(g({"origin": "cache", "matched": 5, "total": 57}))
+        self.assertIsNotNone(g({"origin": "api", "matched": 2, "total": 57}))
+        self.assertIsNotNone(g({"origin": "API da AA falhou: 401", "matched": 0, "total": 57}))
+
+
+class T9FreeGate(Base):
+    """Nada vai para o config sem regra de free conhecida e probe aprovado nesta execução."""
+
+    def setUp(self):
+        self.sel._PROBE_PASSED.clear()
+        self.paid = {"_model_id": "gemini-4-neon", "_source": "google"}
+        self.free = {"_model_id": "tencent/hy4-flash:free", "_source": "openrouter"}
+
+    def test_unprobed_model_blocks(self):
+        self.sel._PROBE_PASSED.add(self.free["_model_id"])
+        reason = self.sel.free_gate(False, self.free, self.paid)
+        self.assertIn("gemini-4-neon", reason)
+
+    def test_all_probed_free_passes(self):
+        self.sel._PROBE_PASSED.update({self.free["_model_id"], self.paid["_model_id"]})
+        self.assertIsNone(self.sel.free_gate(False, self.free, self.paid, None))
+
+    def test_skip_probe_blocks(self):
+        self.sel._PROBE_PASSED.add(self.free["_model_id"])
+        self.assertIsNotNone(self.sel.free_gate(True, self.free))
+
+    def test_unknown_source_blocks(self):
+        odd = {"_model_id": "x/pago", "_source": "desconhecida"}
+        self.sel._PROBE_PASSED.add(odd["_model_id"])
+        self.assertIn("sem regra de free", self.sel.free_gate(False, odd))
+
+    def test_google_limit_zero_never_passes_probe(self):
+        from unittest import mock
+        import urllib.error, io
+        err = urllib.error.HTTPError("u", 429, "x", {}, io.BytesIO(
+            b'{"error":{"message":"Quota exceeded ... limit: 0"}}'))
+        m = {"_model_id": "gemini-4-carbon", "_source": "google", "_family": "g4c",
+             "_context": 1, "_caps": {}}
+        with mock.patch.object(self.sel.urllib.request, "urlopen", side_effect=err), \
+             mock.patch.object(self.sel, "google_key", return_value="k" * 30), \
+             mock.patch.object(self.sel, "mark_not_free") as marked:
+            self.sel._PROBE_CACHE.pop("gemini-4-carbon", None)
+            self.assertFalse(self.sel.probe_ok(m))
+        marked.assert_called_once()          # passou pelo ramo "limit: 0" (pago)
+        self.assertIsNotNone(self.sel.free_gate(False, m))
+
+
+class T8BenchLM(unittest.TestCase):
+    """BenchLM complementa a AA: preenche lacunas, entra na média, falha não bloqueia."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(SCRIPTS))
+        import benchlm_scores
+        cls.b = benchlm_scores
+        row = lambda slug, name, s, ev="supported": {"slug": slug, "canonicalModelKey": slug,
+                                                     "model": name, "displayScore": s,
+                                                     "evidenceStatus": ev}
+        cls.data = {"items": [row("gemini-4-neon", "Gemini 4 Neon", 90.0),
+                              row("gemini-3-7-flash", "Gemini 3.7 Flash", 45.0, "estimated")],
+                    "categories": {"coding": [row("gemini-4-neon", "Gemini 4 Neon", 80.0)],
+                                   "agentic": []}}
+
+    def models(self):
+        return [{"_model_id": "gemini-4-neon", "_aa": {"intel": 60.0, "coding": 60.0,
+                                                      "agentic": 60.0, "aa_name": "Neon"}},
+                {"_model_id": "gemini-3.7-flash"},
+                {"_model_id": "modelo-desconhecido"}]
+
+    def run_annotate(self, data):
+        from unittest import mock
+        ms = self.models()
+        with mock.patch.object(self.b, "load", return_value=(data, "download")):
+            st = self.b.annotate(ms, Path(tempfile.gettempdir()))
+        return ms, st
+
+    def test_fills_gap_and_averages(self):
+        ms, st = self.run_annotate(self.data)
+        neon, flash, unknown = ms
+        self.assertEqual(neon["_aa"]["sources"], ["aa", "benchlm"])
+        self.assertEqual(neon["_aa"]["intel"], 80.0)       # 0.5*60 + 0.5*100
+        self.assertEqual(neon["_aa"]["coding"], 80.0)      # 0.5*60 + 0.5*100 (categoria)
+        self.assertEqual(flash["_aa"]["sources"], ["benchlm"])
+        self.assertEqual(flash["_aa"]["intel"], 50.0)      # 45/90 normalizado
+        self.assertIsNone(unknown["_aa"])
+        self.assertEqual((st["matched"], st["added"]), (2, 1))
+
+    def test_estimated_weighs_less(self):
+        aa = {"intel": 40.0, "coding": 40.0, "agentic": 40.0, "aa_name": "x"}
+        blm = {"intel": 80.0, "coding": 80.0, "agentic": 80.0, "blm_name": "x",
+               "evidence": "estimated"}
+        self.assertEqual(self.b.merge(aa, blm)["intel"], 50.0)   # 0.75*40 + 0.25*80
+
+    def test_unavailable_keeps_aa_only(self):
+        from unittest import mock
+        ms = self.models()
+        with mock.patch.object(self.b, "load", return_value=(None, "BenchLM indisponível")):
+            st = self.b.annotate(ms, Path(tempfile.gettempdir()))
+        self.assertFalse(st["used"])
+        self.assertEqual(ms[0]["_aa"]["intel"], 60.0)
+        self.assertEqual(ms[0]["_aa"]["sources"], ["aa"])
+        self.assertIsNone(ms[1].get("_aa"))
+
+
+class T10DryRunBenchmarkCaches(unittest.TestCase):
+    """R9: --dry-run não grava aa_cache.json nem benchlm_cache.json (download ok, disco intacto)."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(SCRIPTS))
+        import aa_scores
+        import benchlm_scores
+        cls.aa, cls.b = aa_scores, benchlm_scores
+
+    def setUp(self):
+        self.state = Path(tempfile.mkdtemp(prefix="t_v5_dryrun_"))
+        self.addCleanup(shutil.rmtree, self.state, True)
+
+    def annotate_both(self, read_only):
+        from unittest import mock
+        with mock.patch.object(self.aa, "_fetch", return_value=[]), \
+             mock.patch.object(self.b, "_fetch", return_value={"items": [], "categories": {}}), \
+             mock.patch.dict(os.environ, {"ARTIFICIAL_ANALYSIS_API_KEY": "k"}):
+            self.aa.annotate([], self.state, read_only=read_only)
+            self.b.annotate([], self.state, read_only=read_only)
+        return sorted(p.name for p in self.state.iterdir())
+
+    def test_read_only_leaves_state_dir_untouched(self):
+        self.assertEqual(self.annotate_both(read_only=True), [])
+
+    def test_real_run_still_writes_caches(self):
+        self.assertEqual(self.annotate_both(read_only=False), ["aa_cache.json", "benchlm_cache.json"])
 
 
 if __name__ == "__main__":

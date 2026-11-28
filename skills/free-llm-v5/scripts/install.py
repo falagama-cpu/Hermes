@@ -28,7 +28,7 @@ import sys
 from pathlib import Path
 
 SCRIPTS = ("hermes-free-model-selector-v5.py", "run_model_selector_v5.py", "aa_scores.py",
-            "nvidia_official_free.py")
+            "benchlm_scores.py", "nvidia_official_free.py")
 JOB_NAME = "choose-best-free-llm-v5"
 SCRIPT_ENTRY = "run_model_selector_v5.py"
 SCHEDULE = "0 2,10,18 * * *"

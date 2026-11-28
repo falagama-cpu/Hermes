@@ -1,6 +1,6 @@
 ---
 name: council
-version: 1.4.1
+version: 1.5.0
 author: fabio
 license: MIT
 description: Run local LLM council (MoA) for cross-model answers.
@@ -22,6 +22,11 @@ Consulte um "council" de LLMs quando o usuário pedir opinião cruzada, compara�
 - Perguntas triviais ou factuais simples (council é caro: ~60-90s por consulta)
 - Situações que precisam de resposta em tempo real
 - Verificação factual estrita de detalhes (RFCs, APIs, números exatos): o chairman sintetiza as respostas dos membros e pode propagar alucinações — em auditoria comparativa o Council teve a menor precisão factual entre as três arquiteturas
+- Auditoria de arquitetura sobre codebase/infraestrutura existente: o Council **não lê o filesystem** e confabula nomes de módulos, hierarquias de classes, stacks de dependências e **fatos de provedor** (preços, tiers gratuitos, cotas, endpoints). Use-o para o raciocínio, as opções e a estrutura de decisão; **verifique cada afirmação estrutural contra os arquivos reais e cada afirmação de provedor contra a API/documentação** antes de repeti-la ou entregá-la como proposta. Confabulação típica: propor "composição sobre `free_llm.core`" (não existe — o V4/V5.1 é um arquivo procedural único, sem classes), citar tier gratuito de provedor que não tem (fal.ai), ou propor um stack de dependências inexistente (Pydantic, Redis, parquet, Prometheus, OpenTelemetry) que não corresponde ao padrão real do código (stdlib + `httpx` + `yaml`). Valide o stack contra os imports do arquivo real antes de aceitar qualquer proposta de arquitetura.
+
+## Escopo: o Council não cria nada
+
+O Council é uma consulta read-only de LLMs. `council.py` não invoca `subprocess`, não abre shell e não chama `profiles.create` — as únicas escritas em disco são `state/last.json` e `state/last.md`, dentro do próprio diretório da skill. Quando o usuário perguntar "o agente criou um bot?" / "o council cria um bot?", a resposta é não, e a verificação é objetiva: `grep -nE "subprocess|os\.system|shell|profiles\.create|write_text" council.py` só deve retornar o par de `write_text` de estado. "Bot" no Hermes é um **perfil Bot Mode**, criado por `hermes profile create <nome>` (CLI) ou pelo RPC `profiles.create` (`tui_gateway/methods_profiles.py`), que materializa `~/.hermes/profiles/<nome>/` com `profile.yaml`, `SOUL.md` e skills — confirme com `hermes profile list`. Os diretórios `bot_relay/` no home do perfil (`roster.json`, `claimed/`, `outbox/`, `replies/`) são encanamento de relay entre conexões, não bots: o `roster.json` fica `{"agents": []}` quando há só uma conexão, e o Desktop só empurra roster com ≥2 pares. Uma sessão titulada "Bot Chat" é o título canônico de chat entre bots, não um bot. `message_agent` (o tool de DM entre bots) só existe se a instalação for Bot-Mode-managed (`profile.yaml` com metadata `hermes-bots`) e a sessão for o Bot Chat canônico.
 
 ## Como funciona
 O script `<skill_dir>/council.py` lê `<perfil>/config.yaml` a cada execução (o seletor free-llm v5 roda 02/10/18h e é o único escritor de model.default, moa.* e fallback_providers; o V4 permanece como infraestrutura). Membros, em ordem de prioridade:
@@ -77,7 +82,7 @@ cd <skill_dir> && COUNCIL_PROFILE=<perfil> ./council.sh "sua pergunta aqui" --me
 Requisitos: [`uv`](https://docs.astral.sh/uv/) (instala Python ≥ 3.10, `httpx` e `pyyaml` no 1º uso) e o perfil com o seletor free-llm **V5** instalado (ele preenche MAIN/MoA/fallbacks que viram membros).
 
 - `--members N` — quantos modelos no council (default 4; mínimo 2)
-- `--json` — imprime JSON em stdout
+- `--json` — imprime em stdout o mesmo documento de `state/last.json` **mais** `final` (a síntese do chairman: string markdown ou dict), `stage1`, `stage2` e `chairman_model`. Redirecione para arquivo (`> out.json 2>&1`) — o documento tem dezenas de KB e o stdout do terminal corta.
 - Estado: `state/last.json` e `state/last.md` (sobrescritos a cada run)
 - `COUNCIL_MEMBER_TIMEOUT` — segundos por membro nos estágios 1-2 (padrão 120)
 - `COUNCIL_MEMBER_SWAPS` — trocas automáticas por posição (padrão 2)
@@ -110,10 +115,12 @@ Para alterar esta skill sem risco, veja `references/skill-maintenance.md` — ba
 - 429 de um membro no estágio 1 é rejeitado na hora (swap ao invés de backoff×3 no mesmo provider): as cotas são por conta, retries no membro que já retornou 429 só estouram rate limit e atrasam o swap — veja o seletor free-llm **V5** (429 falso-verde / cota diária por fonte).
 - Sem GPU local: modelos rodam via API (OpenRouter, NVIDIA, custom endpoints).
 - Chaves carregadas automaticamente de `<perfil>/.env`.
-- **Consulta longa vira background**: com 4 membros o `council.sh` leva ~5-9 min e passa do cap de foreground do terminal, sendo promovido a processo rastreado com notificação. NUNCA re emita o mesmo comando depois disso — use `process(action='poll', session_id=...)` ou espere a notificação de conclusão.
+- **Consulta longa vira background**: com 4 membros o `council.sh` leva ~5-9 min e passa do cap de foreground do terminal, sendo promovido a processo rastreado com notificação. Rode com `persist_on_release=true` — sem isso o processo é morto no fim do turno (`exit -15`, `completion_reason: killed`, `termination_source: agent_close`) e **não escreve `state/last.md`**: a consulta parece ter rodado e não deixou resultado. Confirme que um run terminou olhando o `mtime` de `state/last.md`, não o `output_preview` do processo. Se morreu, reemita UMA vez com `persist_on_release` — não fique repetindo o mesmo comando.
+- **Revisão de artefato com números: recalcule cada número contra a fonte.** O Council só vê o enunciado; ele não abre o `.scad`, o CSV nem o código. Numa revisão de projeto ele citou "eixo Ø22 em furo Ø22" (a fonte tinha Ø8 em Ø22), "parede externa a 120 °C" (o memorial do próprio projeto calculava ~39 °C) e "defletor a 1,5 mm do topo do frasco" (a fonte dava 160 mm). O chairman amplifica o número de qualquer membro. Antes de repetir ou aplicar: grep no arquivo real, refaça a conta, e entregue a tabela `afirmação → confirmado / corrigido / errado` com o número certo. Aplicar uma "correção" baseada em número confabulado estraga um modelo que já estava certo.
 - **Recusa de membro não é veredito**: em temas sensíveis a policy (bypass de licenciamento, DRM, jailbreak), um ou mais membros recusam e o chairman pode sintetizar a recusa, descartando as respostas técnicas dos demais. Rode o council quando o usuário pedir, leia `state/last.md` inteiro (estágio 1 + rankings, não só a resposta final), reporte a divisão — quem respondeu, quem recusou, o que cada um disse — e entregue a resposta técnica justificada pela sua própria evidencia. A recusa vale como sinalizador de limite, não como resposta.
 - A composição muda a cada 8h: o seletor free-llm reescreve `moa.aggregator`/fallbacks — leia os membros sempre no momento do run (`load_council_members`), nunca de um cache da sessão.
 - **Observabilidade:** `state/last.json` traz, além dos estágios, `deduped` (modelos excluídos e motivo), `reserves_used`, `stage_times`, `calls`, `tokens` (somente quando o provedor informa `usage`; nunca estimado).
 - **Health check (`pool.py`):** cobre nvidia, openrouter, nous, cloudflare e google/gemini (via `<base>/openai`, mesma adaptação do `council.py`) e classifica falhas em `autenticacao`, `nao_encontrado`, `rate_limit`, `servidor`, `timeout`, `transporte`, `resposta_invalida`, `resposta_vazia` ou `sem_credencial`.
 - **Compatibilidade com o seletor V5:** o Council lê `config.yaml` a cada execução (sem cache) e o V5 grava as mesmas chaves pelo mesmo `apply_config` do V4 — a composição acompanha o seletor sem adaptação.
 - **TTL de `not_free.json`:** V5 usa `NOT_FREE_TTL_S = 0` — exclusões são momentâneas, re-probed a cada execução. O Council mantém seu próprio `COUNCIL_NOT_FREE_TTL_S` (padrão **24h**). Entra em quarentena apenas se a **idade** da entrada (`now - ts`) for < `COUNCIL_NOT_FREE_TTL_S`; entradas mais antigas são ignoradas, não bloqueando o modelo. O arquivo compartilhado permanece intocado; não cria-se quarentena independente no Council.
+- **Before claiming a side effect, prove it with the code path:** "criou/permutou X" só se sustenta apontando o `write_text`/RPC que executou a ação. Em dúvida, responda o que o código faz e o que o estado real mostra (`state/last.json`, `hermes profile list`), não o que a hipótese sugeriria.

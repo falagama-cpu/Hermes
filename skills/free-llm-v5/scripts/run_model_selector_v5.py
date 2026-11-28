@@ -111,7 +111,8 @@ def main() -> int:
             rc = 3
             errors.append(f"config.yaml não reflete a seleção: esperado MAIN={exp}, lido {after['main']}")
 
-    head = "FALHOU" if rc else ("TROCOU modelos" if before != after else "OK — sem mudança")
+    head = ("BLOQUEADO — escolha sem auditoria, config NÃO alterado" if rc == 4
+            else "FALHOU" if rc else ("TROCOU modelos" if before != after else "OK — sem mudança"))
     lines = [
         f"V5 LLM FREE — {head} ({secs}s) — {t0.strftime('%Y-%m-%d %H:%M:%S')}",
         f"MAIN: {after['main']}",
