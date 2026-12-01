@@ -190,6 +190,12 @@ READ_ONLY = False
 EXIT_USAGE = 2
 EXIT_SELECTION_ABORTED = 3
 PROBE_MAX_ATTEMPTS = 8
+# V5.2.5 — disjuntor por fonte: após N falhas REAIS (503, timeout, cota 429, corpo inválido...)
+# na mesma rodada, a fonte inteira sai da re-seleção e o seletor passa para outros provedores.
+# Reprovação por "não é free" (Google limit 0, Cloudflare 5035) não conta para o disjuntor
+# nem gasta tentativa de papel — é filtro de catálogo, não falha.
+SOURCE_FAIL_LIMIT = int(os.environ.get("HERMES_SOURCE_FAIL_LIMIT", "2"))
+BREAKER_SOURCES = {s.strip() for s in os.environ.get("HERMES_BREAKER_SOURCES", "google").split(",") if s.strip()}
 # V5.2.2 — R2: teto de leitura do corpo do probe (max_tokens=8 => resposta pequena).
 PROBE_MAX_BODY = 64 * 1024
 
@@ -3222,6 +3228,9 @@ def run(args: argparse.Namespace) -> int:
     _LEGACY_FALLBACKS.clear()
     global _MOA_REFS_WARNED
     _MOA_REFS_WARNED = False
+    _SOURCE_FAILS.clear()
+    _ROUND_DEAD_SOURCES.clear()
+    _LAST_PROBE.clear()
     setup_logging(args.verbose)
     load_dotenv(ENV_FILE)
 
@@ -3478,20 +3487,25 @@ def run(args: argparse.Namespace) -> int:
         # R1 (V5.2.2) FAIL-CLOSED: só um candidato APROVADO no probe vira MAIN.
         # (V5.2.1: na 8ª reprovação o re-selecionado saía do laço sem probe.)
         approved_main: Optional[Dict[str, Any]] = None
-        for attempt in range(1, PROBE_MAX_ATTEMPTS + 1):
-            if probe_ok(final_main):
+        attempt = 0
+        for _ in range(PROBE_MAX_ATTEMPTS * 4):  # teto de segurança (não-free não gasta tentativa)
+            _LAST_PROBE.clear()
+            if final_main.get("_source") not in _ROUND_DEAD_SOURCES and probe_ok(final_main):
                 approved_main = final_main
                 break
-            logging.warning(
-                "MAIN %s reprovado no probe (tentativa %d/%d).",
-                final_main["_model_id"], attempt, PROBE_MAX_ATTEMPTS,
-            )
+            if _counts_as_attempt():
+                attempt += 1
+                logging.warning(
+                    "MAIN %s reprovado no probe (tentativa %d/%d).",
+                    final_main["_model_id"], attempt, PROBE_MAX_ATTEMPTS,
+                )
+            else:
+                logging.warning("MAIN %s não é free — descartado sem gastar tentativa.",
+                                final_main["_model_id"])
             dead_families.add(final_main["_family"])
-            if attempt == PROBE_MAX_ATTEMPTS:
+            if attempt >= PROBE_MAX_ATTEMPTS:
                 break
-            cand = choose_main(
-                [m for m in models if m["_family"] not in dead_families]
-            )
+            cand = choose_main(_alive(models, dead_families))
             if not cand:
                 break
             final_main = cand
@@ -3507,21 +3521,31 @@ def run(args: argparse.Namespace) -> int:
         used = {final_main["_family"]}
         used_src = {final_main["_source"]}
         approved_moa: Optional[Dict[str, Any]] = None
-        for attempt in range(1, PROBE_MAX_ATTEMPTS + 1):
+        attempt = 0
+        for _ in range(PROBE_MAX_ATTEMPTS * 4):  # teto de segurança (não-free não gasta tentativa)
             if not final_moa:
                 break
-            if final_moa["_family"] not in used and probe_ok(final_moa):
+            _LAST_PROBE.clear()
+            if (final_moa["_family"] not in used
+                    and final_moa["_family"] not in dead_families
+                    and final_moa.get("_source") not in _ROUND_DEAD_SOURCES
+                    and probe_ok(final_moa)):
                 approved_moa = final_moa
                 break
-            logging.warning(
-                "MOA %s reprovado no probe/conflito (tentativa %d/%d).",
-                final_moa["_model_id"], attempt, PROBE_MAX_ATTEMPTS,
-            )
+            if _counts_as_attempt():
+                attempt += 1
+                logging.warning(
+                    "MOA %s reprovado no probe/conflito (tentativa %d/%d).",
+                    final_moa["_model_id"], attempt, PROBE_MAX_ATTEMPTS,
+                )
+            else:
+                logging.warning("MOA %s não é free — descartado sem gastar tentativa.",
+                                final_moa["_model_id"])
             dead_families.add(final_moa["_family"])
-            if attempt == PROBE_MAX_ATTEMPTS:
+            if attempt >= PROBE_MAX_ATTEMPTS:
                 break
             final_moa = choose_moa(
-                [m for m in models if m["_family"] not in dead_families],
+                _alive(models, dead_families),
                 used,
                 used_src,
             )
@@ -3540,7 +3564,7 @@ def run(args: argparse.Namespace) -> int:
 
         validated_fallbacks: List[Dict[str, Any]] = []
         for fb in final_fallbacks:
-            if fb["_family"] in dead_families:
+            if fb["_family"] in dead_families or fb.get("_source") in _ROUND_DEAD_SOURCES:
                 continue
             # pula colisão com MAIN/MOA (re-seleção pode ter puxado uma família
             # que já está num fallback existente).
@@ -3565,14 +3589,14 @@ def run(args: argparse.Namespace) -> int:
                 f["_source"] for f in validated_fallbacks
             }
             extra = choose_fallbacks(
-                [m for m in models if m["_family"] not in dead_families],
+                _alive(models, dead_families),
                 used_fam,
                 used_src,
             )
             for fb in extra:
                 if len(validated_fallbacks) >= FALLBACK_COUNT:
                     break
-                if fb["_family"] in used_fam:
+                if fb["_family"] in used_fam or fb.get("_source") in _ROUND_DEAD_SOURCES:
                     continue
                 if probe_ok(fb):
                     validated_fallbacks.append(fb)
@@ -3615,7 +3639,7 @@ def run(args: argparse.Namespace) -> int:
             need = MOA_REFERENCE_COUNT - len(final_moa_refs)
             if need <= 0:
                 break
-            pool = [m for m in models if m["_family"] not in ref_dead]
+            pool = _alive(models, ref_dead)
             cands = choose_moa_references(
                 pool,
                 ref_used_fam | {r["_family"] for r in final_moa_refs},
@@ -3981,6 +4005,21 @@ _PROBE_REJECTIONS: List[Dict[str, Any]] = []
 _ROUND_REJECTED_FAMILIES: Set[str] = set()
 # V5.2.3 (R1): modelos (nome no config) de fallbacks legados preservados SEM probe nesta rodada.
 _LEGACY_FALLBACKS: Set[str] = set()
+# V5.2.5: disjuntor por fonte (ver SOURCE_FAIL_LIMIT) e resultado do último probe.
+_SOURCE_FAILS: Dict[str, int] = {}
+_ROUND_DEAD_SOURCES: Set[str] = set()
+_LAST_PROBE: Dict[str, Any] = {}
+
+
+def _alive(models: List[Dict[str, Any]], dead_families: Set[str]) -> List[Dict[str, Any]]:
+    """Candidatos para re-seleção: fora das famílias reprovadas e das fontes desligadas."""
+    return [m for m in models
+            if m["_family"] not in dead_families and m.get("_source") not in _ROUND_DEAD_SOURCES]
+
+
+def _counts_as_attempt() -> bool:
+    """Reprovação por 'não é free' não gasta tentativa do papel."""
+    return not _LAST_PROBE.get("not_free")
 
 
 def _short(value: Any, n: int = 120) -> str:
@@ -4266,6 +4305,15 @@ def probe_ok(model: Optional[Dict[str, Any]]) -> bool:
         logging.warning("Probe %s: exceção %s — reprovado.", model.get("_model_id"), type(exc).__name__)
         res = {"ok": False, "reason": f"exceção no probe: {type(exc).__name__}"}
     ok = bool(res.get("ok"))
+    _LAST_PROBE.clear()
+    _LAST_PROBE.update(res)
+    src = model.get("_source")
+    if not ok and not res.get("not_free") and src in BREAKER_SOURCES and src not in _ROUND_DEAD_SOURCES:
+        _SOURCE_FAILS[src] = _SOURCE_FAILS.get(src, 0) + 1
+        if _SOURCE_FAILS[src] >= SOURCE_FAIL_LIMIT:
+            _ROUND_DEAD_SOURCES.add(src)
+            logging.warning("Fonte %s desligada nesta rodada (%d falhas reais no probe) — "
+                            "seguindo com outros provedores.", src, _SOURCE_FAILS[src])
     if not ok:
         _ROUND_REJECTED_FAMILIES.add(model["_family"])
         _PROBE_REJECTIONS.append({
@@ -4616,7 +4664,7 @@ else:
     # score_role, choose_main, choose_moa, choose_moa_references, choose_fallbacks e
     # fallback_score: implementações da infraestrutura, que chamam as globais acima.
 
-SELECTOR_VERSION = "5.2.3"
+SELECTOR_VERSION = "5.2.5"
 
 
 def main() -> int:

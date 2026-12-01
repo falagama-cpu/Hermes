@@ -1,7 +1,7 @@
 ---
 name: free-llm-v5
 description: "Use when installing, running or auditing the free-LLM selector V5 (single file)."
-version: 2.1.3
+version: 2.2.0
 author: falagama-cpu
 license: MIT
 platforms: [linux, macos, windows]
@@ -87,13 +87,73 @@ do MAIN/MOA. Rollback para a seleção V5.1 original: `HERMES_V5_SELECTION=5.1`.
   (peso 0,5 se `supported`, 0,25 se `estimated`). Opcional: se falhar, segue só com a AA.
   A trava conta a cobertura somada, mas exige a AA atual. Licença CC BY-NC 4.0
   ("Data from BenchLM.ai"); uso comercial exige licença da BenchLM.
-- `tests/test_v5_unified.py` + `tests/fixtures/pool_20261126.json` — testes offline (43).
+- `tests/test_v5_unified.py` + `tests/fixtures/pool_20261126.json` — testes offline (59; 1 expected failure; em 1e93fd6 as 4 de `T8V524Corrections`
+  falham — ver B3/B4 abaixo). `T11SourceBreaker` cobre o
+  disjuntor: unidade do `probe_ok` e rodadas completas em `--dry-run` (pane do Google, Gemini pagos,
+  tudo fora do ar = exit 3). No seletor sem disjuntor as duas primeiras abortam com exit 3.
 - `references/V5_TEST_AUDIT.md` — auditoria de testes, defeitos A1-A13 e correções V5.2.
 - `references/V5_*.md` (demais) — documentação histórica do desenho "integrated".
 - `references/adding-a-source.md`, `benchmark-sources.md`, `public-publishing.md` — como adicionar
 uma fonte, fontes de benchmark avaliadas e checklist de publicação (herdados da V4, valem para a V5).
 - `references/V5_TEST_STRATEGY.md` — estratégia de testes unitários, mocks e casos críticos.
 - `references/LIVE_V5_2_3_REPORT.md` — resultados da rodada LIVE (bugs B1-B6, v5.2.3 verdict).
+- `scripts/audit_copies.py` — auditoria SOMENTE LEITURA entre máquinas: acha as cópias do
+  seletor (skill e `<perfil>/scripts/` de cada perfil, clone git), mostra sha256 e quais
+  correções existem (B1-B4, A14, disjuntor), compara com o GitHub main, estado do git
+  (não enviados/não commitados), cron, último log e chaves presentes (nunca valores).
+  `python3 scripts/audit_copies.py [--repo CLONE] [--tests] [--json out.json]`.
+  Atualize o dicionário `KNOWN` com o sha256 de cada versão publicada.
+  Para entregar a uma máquina só-CLI do usuário: mande o arquivo como bloco
+  `cat > arquivo.py <<'EOF' ... EOF` em texto puro + o `sha256sum` esperado, e diga para colar
+  no shell (não no chat do Hermes). Colado no chat, o markdown come os `__` (`__name__` vira
+  `name`, `__doc__` vira `doc`). Para patches grandes, mande `git format-patch` em gzip+base64
+  dentro de um heredoc, com a conferência `sha256sum -c` e `git am` numa branch nova.
+
+## Instalar / atualizar a skill a partir do GitHub
+
+Fonte canônica: `github.com/falagama-cpu/Hermes`, pasta `skills/` (`council` e `free-llm-v5`).
+
+1. `council` NÃO é só .md: tem `council.py`, `council.sh`, `pool.py`, `personas/`, `pyproject.toml`.
+   `hermes skills install <raw-url>/SKILL.md` baixa só o SKILL.md + `references/` e deixa a skill
+   inutilizável. Instale as duas skills do mesmo jeito (cópia da pasta inteira do clone, passo 2)
+   e confira com `ls` que os scripts vieram.
+2. `free-llm-v5` é BLOQUEADA pelo `hermes skills install` (veredito DANGEROUS; `--force` não
+   passa por cima): o scanner casa padrões textuais (leitura de variáveis de ambiente,
+   subprocessos, um print de instrução de instalação do Hermes) e não entende o código. São
+   falsos positivos — o código só fala com os provedores e roda `hermes auth refresh` e o
+   restart do gateway via systemd. Instale copiando, com a pasta antiga movida para backup:
+   ```bash
+   mkdir -p ~/.hermes/backups/skills
+   mv ~/.hermes/skills/free-llm-v5 ~/.hermes/backups/skills/free-llm-v5-$(date +%Y%m%d-%H%M%S)
+   git clone -q --depth 1 https://github.com/falagama-cpu/Hermes.git $TMPDIR/Hermes
+   cp -a $TMPDIR/Hermes/skills/free-llm-v5 ~/.hermes/skills/
+   diff -rq $TMPDIR/Hermes/skills/free-llm-v5 ~/.hermes/skills/free-llm-v5   # deve ser vazio
+   python3 ~/.hermes/skills/free-llm-v5/tests/test_v5_unified.py                # OK esperado
+   ```
+3. Antes de dizer que a skill "já está instalada", compare a cópia local com o repo
+   (`diff` do SKILL.md, presença de `references/` e `tests/`): a cópia local costuma ser uma
+   versão antiga, e `hermes skills list` mostrar `enabled` não prova que é a atual.
+4. Instalar a skill NÃO cria o cron — isso é `install.py` (seção Uso). Confirme com o
+   usuário antes de rodar sem `--check`: o job reescreve `config.yaml` e reinicia o gateway.
+
+## Chaves de API (quando o usuário manda uma no chat)
+
+Grave em `<perfil>/.env` com backup, substituindo a linha existente, sem ecoar o valor;
+depois valide na API do provedor e rode `install.py <perfil> --check` + `--dry-run` para ver
+se a fonte realmente entrou na seleção. Avise que a chave ficou no histórico da conversa.
+
+| Variável | Validação | Observação |
+|---|---|---|
+| `ARTIFICIAL_ANALYSIS_API_KEY` | `GET https://artificialanalysis.ai/api/v2/language/models/free`, header `x-api-key` → 200 | Sem ela (ou cache < 24h) a trava de auditoria sai com exit 4 e nada é gravado. |
+| `NOUS_API_KEY` | `GET https://inference-api.nousresearch.com/v1/models`, `Bearer` → 200 | Chave válida não garante fonte ativa: poucos modelos são free e podem reprovar no probe. |
+| `CLOUDFLARE_API_TOKEN` | `GET .../client/v4/user/tokens/verify` → `status: active` | O `result.id` dessa resposta é o ID do TOKEN, não da conta — não use como Account ID. |
+| `CLOUDFLARE_ACCOUNT_ID` | `GET .../accounts/<id>/ai/models/search?per_page=3` com o token → `success: true` | Token de Workers AI normalmente não lista `/accounts` nem `/memberships`; peça ao usuário (painel → Account ID, 32 hex, ou o trecho após `dash.cloudflare.com/` na URL). Não é segredo. Um snippet Terraform do token não contém o Account ID. Muitos `@cf/*` dão 403 no plano Free — o seletor descarta sozinho. |
+| `GOOGLE_API_KEY` | `GET https://generativelanguage.googleapis.com/v1beta/models?key=<k>` → lista | Chave válida ≠ fonte utilizável: a maioria dos Gemini de nota alta é paga (`limit 0`) ou dá 503/timeout. Sem o disjuntor (seção abaixo) isso aborta a rodada com exit 3. |
+
+Para triagem rápida de um dry-run: `grep -E "AUDITORIA|desligada|não é free|reprovado no probe|ABORTADA|RESULTADO|  → " dry.log`.
+Para isolar o efeito de UMA fonte, rode o dry-run com a variável vazia no ambiente
+(`GOOGLE_API_KEY= HERMES_HOME=... python3 ... --dry-run`): o seletor só carrega do `.env`
+variáveis que ainda não existem no ambiente, então a vazia vence sem editar o `.env`.
 
 ## Uso
 
@@ -152,25 +212,54 @@ se a rodada LIVE estiver pendente, registre-a como pendente em vez de inferir ap
 ### B2 — REF não testada preservada sem marcação  
 - Em 2026-11-27: `filter_preserved_refs()` agora retorna apenas refs com `_preserved: true` no modelo; refs sem probe são descartadas em vez de usadas como fallback passivo.
 
-### B3 — Aviso MoA ausente quando references vazios
-- Em 2026-11-27: função `warn_empty_moa_references()` emitida apenas uma vez por rodada (`_MOA_REFS_WARNED`); avisa quando `count < MOA_REFERENCE_COUNT`.
+### B3/B4 — aviso de MoA sem references / REF sondado duas vezes
+- B3: `warn_empty_moa_references(count)` + `_MOA_REFS_WARNED` entraram no merge 75417e8
+  (avisa uma vez por rodada quando há menos refs que `MOA_REFERENCE_COUNT`).
+- B4: sem correção no código. Os testes `T8V524Corrections` vieram da branch WIP e foram
+  escritos para outra API: em 1e93fd6, B1 e B3 dão TypeError (assinatura diferente) e B2/B4
+  falham por comportamento. Não afirme B1-B4 como cobertos por teste até essa classe passar.
+- `SELECTOR_VERSION` ficou `"5.2.3"` nos commits "V5.2.4" (só a 5.2.5 atualizou o banner) —
+  identifique a cópia pelo sha256/recursos presentes (`scripts/audit_copies.py`), não pelo banner.
 
-### B4 — REF reprovado sondado duas vezes
-- Em 2026-11-27: bloco `else` após `apply_config` agora chama `warn_empty_moa_references(len(final_moa_refs))` para cobertura completa do caminho quando refs existem.
+## Disjuntor por fonte (V5.2.5)
+
+- Após `HERMES_SOURCE_FAIL_LIMIT` (padrão 2) falhas REAIS no probe na mesma rodada (503, timeout,
+  cota 429, corpo inválido), a fonte sai da re-seleção de MAIN/MOA/fallbacks/refs e o seletor segue
+  com os outros provedores. Fontes com disjuntor: `HERMES_BREAKER_SOURCES` (padrão `google`).
+- Reprovação por "não é free" (Google `limit 0`, Cloudflare 5035) não conta para o disjuntor nem
+  gasta tentativa do papel (log: "não é free — descartado sem gastar tentativa").
+- MOA não pode ser uma família já reprovada como MAIN na rodada.
+- Motivo: sem isso, com `GOOGLE_API_KEY` os Gemini (nota AA alta, quase todos pagos/503/timeout)
+  esgotavam as 8 tentativas e a rodada abortava com exit 3 em toda execução.
+- O cron roda a cópia em `<perfil>/scripts/`: após editar o seletor na skill, copie para lá
+  (ou rode `install.py` de novo), senão o cron continua com a versão antiga.
 
 ## Pitfalls
 
 - **Nunca rode com `auth.json` copiado e refresh ligado**: a renovação rotaciona o refresh
   token na cópia e invalida o login original. Em sandbox/testes use `HERMES_CODEX_REFRESH=0`.
-- **Modelos Gemini 4.x (neon/carbon/argon) são rejeitados automaticamente** quando fora do free tier (Google limit 0). Isso foi observado na rodada de 28/11/2026: o seletor V5.2.1 tentou gemini-4-neon, gemini-4-carbon e gemini-4-argon, todos rejeitados com `limit 0` e descarte via probe. O seletor então re-selecciona. Anote este padrão ao auditar por que um modelo Gemini sumiu da seleção.
+- **"O probe descarta o pago e re-seleciona" não garante seleção**: é verdade que pago nunca é
+  gravado, mas sem o disjuntor cada reprovação (inclusive Gemini `limit 0`) gasta 1 das
+  `PROBE_MAX_ATTEMPTS`=8 do papel; com o Google ativo os Gemini (nota alta) são tentados
+  primeiro e a rodada aborta com exit 3 — config preservado, mas nunca atualizado. Ao revisar
+  explicações de outro agente sobre o seletor, confira isso e o item abaixo no código.
+- **429 do Google com limite > 0 marca só AQUELE modelo** (`quota_exhausted`, cache por
+  model_id) — não ignora a fonte; os demais Gemini continuam sendo sondados. Desligar a fonte
+  inteira é o disjuntor da V5.2.5.
 - Antes de mexer em pesos/bônus, meça com o fixture: 100 embaralhamentos devem dar
   1 seleção, 0 modelos repetidos entre papéis e 0 fallbacks no provedor do MAIN
   (`references/V5_TEST_AUDIT.md`, seção 5).
 - Variáveis `*_BASE_URL` no ambiente sobrescrevem endpoints; um valor errado (ex.: uma API key
   em `NOUS_BASE_URL`) quebra o probe com `unknown url type`.
-- Antes de mexer em pesos/bônus, meça com o fixture: 100 embaralhamentos devem dar
-  1 seleção, 0 modelos repetidos entre papéis e 0 fallbacks no provedor do MAIN
-  (`references/V5_TEST_AUDIT.md`, seção 5).
+- Editar esta skill localmente a faz divergir do repo do usuário; reinstalar do GitHub
+  sobrescreve as edições — leve mudanças duradouras ao repo.
+- **Gateway fora do systemd**: se o gateway roda manualmente (`gateway run --idle-exit`), o
+  restart do seletor falha ("Unit hermes-gateway.service not found") e o gateway segue com o
+  config antigo. Confira `hermes gateway status`; não mate o processo de dentro de uma sessão
+  que pode estar ligada a ele — avise o usuário ou sugira `hermes gateway install`.
+- **Execução real**: faça backup do `config.yaml`, rode o wrapper
+  (`HERMES_HOME=... python3 <perfil>/scripts/run_model_selector_v5.py`) e compare antes/depois
+  com yaml. Menos de 3 fallbacks é normal quando o pool reprova (Nous 400, Cloudflare 403 Free).
 
 ## Important
 

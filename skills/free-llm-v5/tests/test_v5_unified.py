@@ -10,8 +10,10 @@ leitura/renovação do token ChatGPT/Codex e o wrapper de cron.
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import importlib.util
+import io
 import json
 import logging
 import os
@@ -659,6 +661,135 @@ class T10DryRunBenchmarkCaches(unittest.TestCase):
 
     def test_real_run_still_writes_caches(self):
         self.assertEqual(self.annotate_both(read_only=False), ["aa_cache.json", "benchlm_cache.json"])
+
+
+
+
+class T11SourceBreaker(Base):
+    """V5.2.5: disjuntor por fonte. Falhas REAIS (503, timeout...) de uma fonte em
+    BREAKER_SOURCES desligam a fonte na rodada; reprovação "não é free" (Google limit 0,
+    Cloudflare 5035) não conta para o disjuntor nem gasta tentativa do papel."""
+
+    OK = {"ok": True, "http_status": 200, "latency_ms": 100}
+    DOWN = {"ok": False, "http_status": 503, "reason": "HTTP 503"}
+    PAID = {"ok": False, "http_status": 429, "not_free": True,
+            "reason": "google: fora do free tier (limit 0)"}
+
+    def setUp(self):
+        for s in (self.sel._SOURCE_FAILS, self.sel._ROUND_DEAD_SOURCES, self.sel._LAST_PROBE,
+                  self.sel._PROBE_PASSED, self.sel._ROUND_REJECTED_FAMILIES):
+            s.clear()
+        self.sel._PROBE_REJECTIONS.clear()
+
+    @staticmethod
+    def m(i, src="google"):
+        return {"_model_id": f"{src}-m{i}", "_source": src, "_family": f"{src}-fam{i}"}
+
+    def probe(self, model, res):
+        from unittest import mock
+        with mock.patch.object(self.sel, "warmup_model", return_value=dict(res)), \
+             mock.patch.object(self.sel, "record_reliability"):
+            return self.sel.probe_ok(model)
+
+    # --- unidade: probe_ok alimenta o disjuntor -----------------------------------------
+    def test_defaults(self):
+        self.assertEqual(self.sel.SOURCE_FAIL_LIMIT, 2)
+        self.assertEqual(self.sel.BREAKER_SOURCES, {"google"})
+
+    def test_real_failures_trip_breaker_at_limit(self):
+        self.assertFalse(self.probe(self.m(1), self.DOWN))
+        self.assertNotIn("google", self.sel._ROUND_DEAD_SOURCES)
+        self.assertFalse(self.probe(self.m(2), self.DOWN))
+        self.assertIn("google", self.sel._ROUND_DEAD_SOURCES)
+        self.assertEqual(self.sel._SOURCE_FAILS["google"], 2)
+
+    def test_not_free_never_trips_breaker(self):
+        for i in range(5):
+            self.assertFalse(self.probe(self.m(i), self.PAID))
+        self.assertNotIn("google", self.sel._ROUND_DEAD_SOURCES)
+        self.assertEqual(self.sel._SOURCE_FAILS.get("google", 0), 0)
+
+    def test_source_outside_breaker_list_never_trips(self):
+        for i in range(5):
+            self.assertFalse(self.probe(self.m(i, "openrouter"), self.DOWN))
+        self.assertNotIn("openrouter", self.sel._ROUND_DEAD_SOURCES)
+
+    def test_probe_exception_counts_as_real_failure(self):
+        from unittest import mock
+        with mock.patch.object(self.sel, "warmup_model", side_effect=RuntimeError("boom")), \
+             mock.patch.object(self.sel, "record_reliability"):
+            self.assertFalse(self.sel.probe_ok(self.m(1)))
+            self.assertFalse(self.sel.probe_ok(self.m(2)))
+        self.assertIn("google", self.sel._ROUND_DEAD_SOURCES)
+
+    def test_counts_as_attempt(self):
+        self.probe(self.m(1), self.PAID)
+        self.assertFalse(self.sel._counts_as_attempt())
+        self.probe(self.m(2), self.DOWN)
+        self.assertTrue(self.sel._counts_as_attempt())
+
+    def test_alive_drops_dead_sources_and_families(self):
+        pool = [self.m(1), self.m(2), self.m(3, "nvidia"), self.m(4, "nvidia")]
+        self.sel._ROUND_DEAD_SOURCES.add("google")
+        alive = self.sel._alive(pool, {"nvidia-fam4"})
+        self.assertEqual([x["_model_id"] for x in alive], ["nvidia-m3"])
+
+    # --- integração: rodada completa (--dry-run, sem rede) ------------------------------
+    def run_round(self, probe_result):
+        """probe_result(model) -> resultado do probe. Devolve (rc, probes [(fonte, id)]).
+        SOURCE_BONUS põe os Google no topo do ranking, para serem sondados primeiro."""
+        from unittest import mock
+        calls = []
+
+        def fake_warmup(label, model, timeout_s=15, **kw):
+            if label == "probe":
+                calls.append((model["_source"], model["_model_id"]))
+            return dict(probe_result(model))
+
+        (self.home / "config.yaml").write_text(
+            "model:\n  default: antes\n  provider: p\n", encoding="utf-8")
+        pool = self.pool()
+        for m in pool:  # o fixture guarda só o resultado da seleção; enrich() põe _provider
+            m.setdefault("_provider", "custom" if m["_source"] == "nous" else m["_source"])
+        with mock.patch.object(self.sel, "collect_models", return_value=pool), \
+             mock.patch.object(self.sel, "_load_not_free", return_value={}), \
+             mock.patch.object(self.sel, "warmup_model", side_effect=fake_warmup), \
+             mock.patch.dict(self.sel.SOURCE_BONUS, {"google": 1000}), \
+             mock.patch.object(self.sel.aa_scores, "annotate",
+                               return_value={"used": True, "origin": "api", "matched": 40,
+                                             "total": 57}), \
+             mock.patch.object(self.sel.benchlm_scores, "annotate",
+                               return_value={"used": False, "origin": "teste", "matched": 0,
+                                             "added": 0}), \
+             mock.patch.object(sys, "argv", ["sel", "--dry-run", "--force"]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            rc = self.sel.main()
+        return rc, calls
+
+    def by_source(self, google_res):
+        return lambda m: google_res if m["_source"] == "google" else self.OK
+
+    def test_round_survives_google_outage(self):
+        rc, calls = self.run_round(self.by_source(self.DOWN))
+        self.assertEqual(rc, 0)
+        self.assertIn("google", self.sel._ROUND_DEAD_SOURCES)
+        # desligada a fonte, nenhum outro Google é sondado (MAIN, MOA, fallbacks, refs)
+        google = [c for c in calls if c[0] == "google"]
+        self.assertEqual(len(google), self.sel.SOURCE_FAIL_LIMIT)
+        self.assertTrue(any(c[0] != "google" for c in calls))
+
+    def test_paid_google_does_not_trip_breaker_nor_spend_attempts(self):
+        """Mais Google 'não free' que PROBE_MAX_ATTEMPTS no topo do ranking do MAIN:
+        sem a V5.2.5 o MAIN esgotava as 8 tentativas e a rodada abortava (exit 3)."""
+        rc, calls = self.run_round(self.by_source(self.PAID))
+        self.assertEqual(rc, 0)
+        self.assertNotIn("google", self.sel._ROUND_DEAD_SOURCES)
+        google = [c for c in calls if c[0] == "google"]
+        self.assertGreater(len(google), self.sel.PROBE_MAX_ATTEMPTS)
+
+    def test_main_still_fail_closed_when_everything_is_down(self):
+        rc, _ = self.run_round(lambda m: self.DOWN)
+        self.assertEqual(rc, self.sel.EXIT_SELECTION_ABORTED)
 
 
 if __name__ == "__main__":
