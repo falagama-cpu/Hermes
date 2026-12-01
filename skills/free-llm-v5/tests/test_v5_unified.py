@@ -117,7 +117,8 @@ class T1Standalone(Base):
         """Arquivo único: carrega numa pasta que NÃO tem o seletor V4."""
         d = Path(tempfile.mkdtemp(prefix="t_v5_alone_"))
         try:
-            for f in ("hermes-free-model-selector-v5.py", "aa_scores.py", "nvidia_official_free.py"):
+            for f in ("hermes-free-model-selector-v5.py", "aa_scores.py", "benchlm_scores.py",
+                      "nvidia_official_free.py"):
                 shutil.copy(SCRIPTS / f, d / f)
             self.assertFalse(list(d.glob("*v4*")))
             mod = load_selector(self.home, src_dir=d, name="sel_v5_alone")
@@ -628,6 +629,36 @@ class T8BenchLM(unittest.TestCase):
         self.assertEqual(ms[0]["_aa"]["intel"], 60.0)
         self.assertEqual(ms[0]["_aa"]["sources"], ["aa"])
         self.assertIsNone(ms[1].get("_aa"))
+
+
+class T10DryRunBenchmarkCaches(unittest.TestCase):
+    """R9: --dry-run não grava aa_cache.json nem benchlm_cache.json (download ok, disco intacto)."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(SCRIPTS))
+        import aa_scores
+        import benchlm_scores
+        cls.aa, cls.b = aa_scores, benchlm_scores
+
+    def setUp(self):
+        self.state = Path(tempfile.mkdtemp(prefix="t_v5_dryrun_"))
+        self.addCleanup(shutil.rmtree, self.state, True)
+
+    def annotate_both(self, read_only):
+        from unittest import mock
+        with mock.patch.object(self.aa, "_fetch", return_value=[]), \
+             mock.patch.object(self.b, "_fetch", return_value={"items": [], "categories": {}}), \
+             mock.patch.dict(os.environ, {"ARTIFICIAL_ANALYSIS_API_KEY": "k"}):
+            self.aa.annotate([], self.state, read_only=read_only)
+            self.b.annotate([], self.state, read_only=read_only)
+        return sorted(p.name for p in self.state.iterdir())
+
+    def test_read_only_leaves_state_dir_untouched(self):
+        self.assertEqual(self.annotate_both(read_only=True), [])
+
+    def test_real_run_still_writes_caches(self):
+        self.assertEqual(self.annotate_both(read_only=False), ["aa_cache.json", "benchlm_cache.json"])
 
 
 if __name__ == "__main__":
