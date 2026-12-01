@@ -1,7 +1,7 @@
 ---
 name: free-llm-v5
 description: "Use when installing, running or auditing the free-LLM selector V5 (single file)."
-version: 2.1.2
+version: 2.1.3
 author: falagama-cpu
 license: MIT
 platforms: [linux, macos, windows]
