@@ -26,7 +26,6 @@ HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / "scripts"
 SELECTOR = SCRIPTS / "hermes-free-model-selector-v5.py"
 FIXTURE = HERE / "fixtures" / "live_20261201.json"
-REPO = HERE.parents[2]
 
 
 def load(name: str):
@@ -39,9 +38,16 @@ def load(name: str):
 
 
 def git_blob(rev: str) -> bytes:
-    rel = SELECTOR.relative_to(REPO).as_posix()
-    return subprocess.run(["git", "show", f"{rev}:{rel}"], cwd=REPO, capture_output=True,
-                          check=True).stdout
+    """Cópia real de uma versão antiga do seletor, tirada do histórico git. Exige o clone de
+    falagama-cpu/Hermes (numa cópia instalada da skill não há histórico: rode no clone)."""
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=HERE, capture_output=True, text=True)
+    repo = Path(top.stdout.strip()) if top.returncode == 0 else None
+    rel = SELECTOR.relative_to(repo).as_posix() if repo and SELECTOR.is_relative_to(repo) else None
+    got = subprocess.run(["git", "show", f"{rev}:{rel}"], cwd=repo, capture_output=True) if rel else None
+    if not got or got.returncode != 0:
+        raise AssertionError(f"histórico git indisponível para {rev}: estes testes rodam no clone de "
+                             f"falagama-cpu/Hermes, não numa cópia instalada da skill")
+    return got.stdout
 
 
 AC = load("audit_copies")

@@ -103,6 +103,9 @@ do MAIN/MOA. Rollback para a seleção V5.1 original: `HERMES_V5_SELECTION=5.1`.
   (sementes fixas; `SEED=n` reproduz uma): nada gravado sem aprovação, nenhuma rota sondada 2x,
   teto de probes, abort sem tocar o estado, família reprovada nunca gravada, uma família por papel.
 - `tests/test_audit_tools.py` — testes de `audit_copies.py`, `critico_fallbacks.py` e do runner.
+  Dois deles leem versões antigas do seletor no histórico git: rode no clone do repositório; numa
+  cópia instalada (sem `.git`) eles falham com "histórico git indisponível" — use ali
+  `test_v5_unified.py` e `test_round_invariants.py`.
 - `scripts/critico_fallbacks.py` — teste crítico offline: execução real (`--cron-mode`) com só
   MAIN e MOA aprovados; exige exit 3 e estado do HOME intacto. Usa o `probe_ok` real (só a camada
   HTTP é falsa), pool do fixture, HOME temporário próprio; não lê perfis do Hermes.
@@ -120,6 +123,11 @@ uma fonte, fontes de benchmark avaliadas e checklist de publicação (herdados d
 - `references/V5_TEST_STRATEGY.md` — estratégia de testes unitários, mocks e casos críticos.
 - `references/LIVE_V5_2_3_REPORT.md` — rodada LIVE V5.2.3 de 26/11 (bugs B1-B4); a seção
   "Status 2026-11-27" é histórica e tem errata no próprio arquivo.
+- `references/live-audit-procedure.md` — passo a passo da rodada LIVE isolada: alvo por sha,
+  harness, teste crítico offline sem dry-run, testes do commit, atribuição de mudanças em produção.
+- `references/continuous-validation.md` — `scripts/validation_runner.py` (branch V5.2.6+): auditoria
+  offline contínua com reuso por fingerprint, registro de falhas, sandbox sem rede, mutantes,
+  comparação com a versão anterior e relatório único; LIVE/push sempre BLOCKED.
 - `scripts/audit_copies.py` — auditoria SOMENTE LEITURA entre máquinas: acha as cópias do
   seletor (skill e `<perfil>/scripts/` de cada perfil, clone git), mostra sha256 e quais
   correções existem (B1-B4, A14, disjuntor), compara com o GitHub main, estado do git
