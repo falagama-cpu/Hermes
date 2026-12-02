@@ -1,6 +1,6 @@
 ---
 name: council
-version: 1.5.0
+version: 1.6.0
 author: fabio
 license: MIT
 description: Run local LLM council (MoA) for cross-model answers.
@@ -48,8 +48,9 @@ trocas por posição. Reservas, em ordem:
 
 1. slots do `config.yaml` ainda não usados (MoA/fallbacks);
 2. `model-selector/catalog.json` do seletor free-llm **V5** (`../free-llm-v5/`), por índice da Artificial
-   Analysis — sem modelos em quarentena (`reliability.json`, ≥3 falhas) nem recusados por
-   plano (`not_free.json`, com TTL de `COUNCIL_NOT_FREE_TTL_S`); falha recente vai para o fim da fila.
+   Analysis — sem os recusados por plano na rodada que gerou o catálogo (`not_free.json` com `ts`
+   ≥ `catalog.json:generated_at`). Falhas de rodadas anteriores (`reliability.json`) não excluem
+   nem rebaixam: o seletor free-llm (V5.2.8+) re-sonda tudo a cada rodada.
 
 Nunca usa um provider que já falhou na mesma rodada; entre os demais, prefere o de menor carga
 no council. O estágio 2 só pede ranking a quem respondeu, e o parser aceita JSON ou prosa com
@@ -122,5 +123,5 @@ Para alterar esta skill sem risco, veja `references/skill-maintenance.md` — ba
 - **Observabilidade:** `state/last.json` traz, além dos estágios, `deduped` (modelos excluídos e motivo), `reserves_used`, `stage_times`, `calls`, `tokens` (somente quando o provedor informa `usage`; nunca estimado).
 - **Health check (`pool.py`):** cobre nvidia, openrouter, nous, cloudflare e google/gemini (via `<base>/openai`, mesma adaptação do `council.py`) e classifica falhas em `autenticacao`, `nao_encontrado`, `rate_limit`, `servidor`, `timeout`, `transporte`, `resposta_invalida`, `resposta_vazia` ou `sem_credencial`.
 - **Compatibilidade com o seletor V5:** o Council lê `config.yaml` a cada execução (sem cache) e o V5 grava as mesmas chaves pelo mesmo `apply_config` do V4 — a composição acompanha o seletor sem adaptação.
-- **TTL de `not_free.json`:** V5 usa `NOT_FREE_TTL_S = 0` — exclusões são momentâneas, re-probed a cada execução. O Council mantém seu próprio `COUNCIL_NOT_FREE_TTL_S` (padrão **24h**). Entra em quarentena apenas se a **idade** da entrada (`now - ts`) for < `COUNCIL_NOT_FREE_TTL_S`; entradas mais antigas são ignoradas, não bloqueando o modelo. O arquivo compartilhado permanece intocado; não cria-se quarentena independente no Council.
+- **Exclusões só da rodada atual:** o Council exclui da reserva só o que o seletor recusou por plano na rodada do `catalog.json` atual (`not_free.json`, `ts` ≥ `generated_at`; a partir da free-llm V5.2.9 o arquivo guarda todas as recusas da rodada). Recusa ou falha de rodada anterior não bloqueia — o servidor pode só ter estado sobrecarregado. Catálogo sem `generated_at`: nada é excluído. `pool.py` sonda os modelos do `catalog.json` atual, não o histórico de `reliability.json`. `COUNCIL_NOT_FREE_TTL_S` foi removido.
 - **Before claiming a side effect, prove it with the code path:** "criou/permutou X" só se sustenta apontando o `write_text`/RPC que executou a ação. Em dúvida, responda o que o código faz e o que o estado real mostra (`state/last.json`, `hermes profile list`), não o que a hipótese sugeriria.

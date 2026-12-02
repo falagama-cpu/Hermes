@@ -871,12 +871,12 @@ def check_prod(r: Runner) -> Result:
 
 
 CHECK_PARAMS = {
-    "expected_selector_version": "5.2.8",
-    "expected_unified_tests": 88,
+    "expected_selector_version": "5.2.9",
+    "expected_unified_tests": 89,
     "a1_test": "test_order_independent_v51",   # defeito A1 da seleção V5.1 (rollback)
     "v525_commit": "640d7fc",
     "v525_selector_sha256": "9ccec568d75c5fd8fc47a6362d074a66dee5bd6a9e784f4df9d09547a5092d2d",
-    "v525_fail_err": [16, 10],   # 10F/10E regressões 5.2.6 + 3F T13 (5.2.7) + 3F T14 (5.2.8)
+    "v525_fail_err": [17, 10],   # 10F/10E regressões 5.2.6 + 3F T13 (5.2.7) + 4F T14 (5.2.8/5.2.9)
 }
 
 
@@ -969,7 +969,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--state-dir", type=Path, required=True)
     ap.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[3])
-    ap.add_argument("--base", default="f724e67")     # V5.2.7 no main
+    ap.add_argument("--base", default="f2b1066")     # V5.2.8 no main
     ap.add_argument("--branch", default="main")
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--force", action="store_true", help="não reutiliza nem retoma")

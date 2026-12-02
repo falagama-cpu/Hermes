@@ -1,7 +1,7 @@
 ---
 name: free-llm-v5
 description: "Use when installing, running or auditing the free-LLM selector V5 (single file)."
-version: 2.5.0
+version: 2.6.0
 author: falagama-cpu
 license: MIT
 platforms: [linux, macos, windows]
@@ -93,12 +93,13 @@ do MAIN/MOA. Rollback para a seleção V5.1 original: `HERMES_V5_SELECTION=5.1`.
   A trava conta a cobertura somada, mas exige a AA atual. Licença CC BY-NC 4.0
   ("Data from BenchLM.ai"); uso comercial exige licença da BenchLM.
 - `tests/test_v5_unified.py` + `tests/fixtures/pool_20261126.json` + `tests/fixtures/live_20261201.json`
-  — testes offline, sem rede (V5.2.8: 88, todos passam; a única expected failure é o defeito A1
+  — testes offline, sem rede (V5.2.9: 89, todos passam; a única expected failure é o defeito A1
   da seleção V5.1, mantida só como rollback). `T8V524Corrections` cobre B1-B4 na API real;
   `T11SourceBreaker` cobre o disjuntor (pane do Google, Gemini pagos, tudo fora do ar = exit 3);
   `T12V526Interactions` (16) cobre B2-B10 e suas interações sobre o dia real de 01/12/2026;
   `T13V527ConfigWrite` (5) cobre a gravação que preserva o documento e o backup;
-  `T14V528CatalogFreshness` (4) cobre o fim da quarentena entre rodadas e o filtro por modalidade.
+  `T14V528CatalogFreshness` (5) cobre o fim da quarentena entre rodadas, o filtro por modalidade e
+  as recusas por plano da rodada em `not_free.json`.
   Teste offline não é validação LIVE: a LIVE da V5.2.6 (dry-run, 01/12 23:21) e a rodada de
   produção da V5.2.6 (01/12 23:46) estão em `references/V5_TEST_AUDIT_20261127.md` §4.
 - `tests/test_round_invariants.py` — 200 rodadas completas com resultados de probe sorteados
@@ -255,6 +256,17 @@ citava testes e um flag `_preserved` que não existiam em nenhum commit. Estado 
   chamava sem argumento (`TypeError`) e esperava outro texto. Aviso e testes corrigidos na V5.2.6.
 - **B4 — defeito real:** família reprovada voltava como ref do MoA. Corrigido na V5.2.6.
 - `SELECTOR_VERSION` ficou `"5.2.3"` nos commits "V5.2.4"; identifique cópias pelo sha256.
+
+## Correções V5.2.9 (seletor `4ff6da765418759c…`, banner `5.2.9`)
+
+- **`not_free.json` guarda todas as recusas por plano da rodada.** Com `NOT_FREE_TTL_S=0`, cada
+  `mark_not_free` descartava as anteriores e o arquivo ficava só com a última (na rodada de 02/12
+  02:00 sobrou `gemini-3.1-pro-preview`; `gemini-4-neon/carbon/argon` se perderam). O seletor não
+  depende disso, mas o council lê o arquivo para montar a reserva. Agora ficam as recusas desde o
+  início da rodada (`_ROUND_STARTED_AT`); as de rodadas anteriores saem na primeira gravação, e a
+  rodada seguinte continua começando sem exclusões.
+- Council 1.6.0 alinhado: usa só as recusas da rodada do catálogo atual e não exclui por falhas
+  de rodadas anteriores (ver `../council/SKILL.md`).
 
 ## Correções V5.2.8 (seletor `5d5835344e395a0e…`, banner `5.2.8`)
 

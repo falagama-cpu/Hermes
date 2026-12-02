@@ -3,7 +3,7 @@
 
 Verifica (skills/council/council.py do repo, importado num HERMES_HOME temporário):
   - pick_reserve nunca devolve um reserva do MESMO provider que falhou
-  - load_reserves exclui modelos em quarentena (fails>=3) e not_free
+  - load_reserves não exclui por falhas de rodadas anteriores (free-llm V5.2.8)
   - _chat: 429 sobe a falha 1x (swap imediato, sem backoff); 500 ainda retria; 200 ok
 """
 import asyncio, json, os, sys, importlib.util, tempfile
@@ -67,10 +67,10 @@ check("A2.pick_reserve_empty_when_all_failed",
       council.pick_reserve([M("n2","custom","nous/x:free","https://inference-api.nousresearch.com/v1","fk")],
                              [], {pk(m_nous)}) is None)
 
-# ---- B. load_reserves exclui quarentena (fails>=3) e not_free ----
+# ---- B. load_reserves: falhas de rodadas anteriores não excluem (V5.2.8) ----
 reserves = council.load_reserves(exclude_models=set())
 models = [r.model for r in reserves]
-check("B.load_reserves_excludes_quarantined", "nous/lagunaQ:free" not in models, f"models={models}")
+check("B.load_reserves_keeps_previously_failed", "nous/lagunaQ:free" in models, f"models={models}")
 check("B2.load_reserves_keeps_healthy", "poolside/lagunaH:free" in models, f"models={models}")
 
 # ---- C. _chat: 429 swap-on-first, 500 retrai, 200 ok ----

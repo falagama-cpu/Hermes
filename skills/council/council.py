@@ -50,10 +50,8 @@ STATE_PATH.mkdir(parents=True, exist_ok=True)
 MEMBER_TIMEOUT_S = float(os.environ.get("COUNCIL_MEMBER_TIMEOUT", "120"))
 MEMBER_SWAPS = int(os.environ.get("COUNCIL_MEMBER_SWAPS", "2"))
 
-# not_free.json: o V5 grava exclusões momentâneas (NOT_FREE_TTL_S=0 no seletor,
-# que re-probeia o pool a cada execução). O Council aplica um TTL próprio para
-# não bloquear modelos por entradas antigas, respeitando restrições ainda vigentes.
-NOT_FREE_TTL_S = float(os.environ.get("COUNCIL_NOT_FREE_TTL_S", str(24 * 3600)))
+# Exclusões do seletor free-llm (V5.2.8) valem só para a rodada que gerou o
+# catálogo atual: falha/recusa de rodada anterior não tira modelo da reserva.
 
 
 def _load_profile_env():
@@ -335,17 +333,24 @@ def provider_key(m: "Member | dict") -> str:
     return prov
 
 
-def _active_not_free(path: Path) -> set[str]:
-    """Modelos efetivamente excluídos por restrição de plano.
+def _catalog_round_start(catalog: dict | list) -> Optional[float]:
+    """Início da rodada do seletor que gerou o catálogo (``generated_at``, epoch)."""
+    import datetime as _dt
+    raw = catalog.get("generated_at") if isinstance(catalog, dict) else None
+    try:
+        return _dt.datetime.fromisoformat(str(raw)).timestamp() if raw else None
+    except ValueError:
+        return None
 
-    O V5 grava not_free.json com NOT_FREE_TTL_S=0 (exclusões momentâneas).
-    O Council aplica um TTL próprio: entradas mais antigas que
-    COUNCIL_NOT_FREE_TTL_S não bloqueiam modelos válidos.
-    """
+
+def _active_not_free(path: Path, round_start: Optional[float]) -> set[str]:
+    """Modelos que o seletor recusou por plano (fora do free tier) NA RODADA do catálogo
+    atual. Recusa de rodada anterior não vale: a rodada seguinte re-sonda o provedor."""
+    if round_start is None:
+        return set()
     data = _read_json(path) or {}
-    now = time.time()
     return {k for k, v in data.items()
-            if isinstance(v, dict) and now - float(v.get("ts", 0)) < NOT_FREE_TTL_S}
+            if isinstance(v, dict) and float(v.get("ts", 0)) >= round_start}
 
 
 def _read_json(path: Path) -> dict | list:
@@ -360,14 +365,14 @@ def load_reserves(exclude_models: set[str], limit: int = 12) -> list[Member]:
 
     Fonte = avaliação automática do seletor free-llm: entradas do config.yaml
     ainda não usadas (MoA/fallbacks) e depois o catalog.json inteiro, por índice
-    de inteligência da Artificial Analysis. Exclui quarentena (reliability.json,
-    >=3 falhas seguidas) e recusados por plano (not_free.json). Sem catálogo
+    de inteligência da Artificial Analysis. Exclui só o que o seletor recusou por
+    plano na rodada do catálogo atual (not_free.json); falhas de rodadas anteriores
+    (reliability.json) não excluem nem rebaixam — free-llm V5.2.8. Sem catálogo
     (free-llm não instalado) a reserva usa só o config.
     """
     sel = HERMES_HOME / "model-selector"
-    rel = _read_json(sel / "reliability.json") or {}
-    not_free = _active_not_free(sel / "not_free.json")
     catalog = _read_json(sel / "catalog.json")
+    not_free = _active_not_free(sel / "not_free.json", _catalog_round_start(catalog))
     cat = catalog.get("models", []) if isinstance(catalog, dict) else []
     account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
 
@@ -393,16 +398,11 @@ def load_reserves(exclude_models: set[str], limit: int = 12) -> list[Member]:
         src = c.get("source")
         if src not in _SOURCE_ENDPOINTS or c.get("model") in not_free:
             continue
-        fails = int((rel.get(f"{src}::{c.get('family')}") or {}).get("fails", 0))
-        if fails >= 3:
-            continue
         if src == "cloudflare" and not account:
             continue
         prov, base, key_env = _SOURCE_ENDPOINTS[src]
-        cat_entries.append({"provider": prov, "model": c["model"], "_fails": fails,
+        cat_entries.append({"provider": prov, "model": c["model"],
                             "base_url": base.format(account=account), "key_env": key_env})
-    # falha recente vai para o fim da fila do catálogo (sort estável mantém a qualidade)
-    cat_entries.sort(key=lambda e: 1 if e["_fails"] > 0 else 0)
     entries += cat_entries
 
     out: list[Member] = []

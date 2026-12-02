@@ -56,6 +56,12 @@ def _write_config(home: Path, cfg: dict) -> None:
     (home / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 
 
+def _iso(ts: float) -> str:
+    """Formato de catalog.json/generated_at do seletor (ISO 8601 UTC)."""
+    import datetime as _dt
+    return _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).isoformat()
+
+
 def _write_json(home: Path, name: str, data) -> None:
     d = home / "model-selector"
     d.mkdir(parents=True, exist_ok=True)
@@ -195,13 +201,14 @@ class CouncilV51Test(unittest.TestCase):
 
     # ------------------------------------------------------------ Teste C ---
     def test_c_reservas(self):
-        """Reservas respeitam catálogo, quarentena, not_free e falhas recentes."""
+        """Reservas seguem a qualidade do catálogo; falhas de rodadas anteriores do seletor
+        não excluem nem rebaixam (free-llm V5.2.8: quarentena só dura a rodada)."""
         _write_config(self.home, BASE_CONFIG)
         now = time.time()
-        _write_json(self.home, "catalog.json", {"models": [
+        _write_json(self.home, "catalog.json", {"generated_at": _iso(now - 600), "models": [
             {"source": "nvidia", "model": "nvidia/good", "family": "nvidia/good",
              "capabilities": {"reasoning": 90}},
-            {"source": "nvidia", "model": "nvidia/quarantined", "family": "nvidia/quarantined",
+            {"source": "nvidia", "model": "nvidia/failed-before", "family": "nvidia/failed-before",
              "capabilities": {"reasoning": 95}},
             {"source": "nvidia", "model": "nvidia/notfree", "family": "nvidia/notfree",
              "capabilities": {"reasoning": 99}},
@@ -209,7 +216,7 @@ class CouncilV51Test(unittest.TestCase):
              "capabilities": {"reasoning": 80}},
         ]})
         _write_json(self.home, "reliability.json", {
-            "nvidia::nvidia/quarantined": {"fails": 5, "last_ok": None, "samples": 5},
+            "nvidia::nvidia/failed-before": {"fails": 5, "last_ok": None, "samples": 5},
             "nvidia::nvidia/flaky": {"fails": 1, "last_ok": "2026-01-01T00:00:00+00:00", "samples": 2},
         })
         _write_json(self.home, "not_free.json", {
@@ -217,19 +224,18 @@ class CouncilV51Test(unittest.TestCase):
         })
         reserves = self.council.load_reserves(set(), limit=12)
         models = [r.model for r in reserves]
-        self.assertIn("nvidia/good", models)
-        self.assertNotIn("nvidia/quarantined", models)   # quarentena
-        self.assertNotIn("nvidia/notfree", models)       # not_free vigente
-        self.assertIn("nvidia/flaky", models)            # falha recente não exclui
-        # falha recente vai para o fim da fila
-        self.assertLess(models.index("nvidia/good"), models.index("nvidia/flaky"))
+        self.assertNotIn("nvidia/notfree", models)       # recusado por plano NESTA rodada
+        catalog_ids = {"nvidia/good", "nvidia/failed-before", "nvidia/flaky"}
+        cat_order = [m for m in models if m in catalog_ids]
+        self.assertEqual(cat_order, ["nvidia/failed-before", "nvidia/good", "nvidia/flaky"])
 
     # ------------------------------------------------------------ Teste D ---
-    def test_d_not_free_ttl(self):
-        """Entradas antigas não bloqueiam; entradas recentes bloqueiam."""
+    def test_d_not_free_vale_so_na_rodada_do_catalogo(self):
+        """not_free.json só bloqueia o que o seletor recusou na rodada que gerou o catálogo
+        atual; recusa de rodada anterior não bloqueia (a próxima rodada re-sonda)."""
         _write_config(self.home, BASE_CONFIG)
         now = time.time()
-        _write_json(self.home, "catalog.json", {"models": [
+        _write_json(self.home, "catalog.json", {"generated_at": _iso(now - 3600), "models": [
             {"source": "nvidia", "model": "nvidia/old", "family": "nvidia/old",
              "capabilities": {"reasoning": 90}},
             {"source": "nvidia", "model": "nvidia/new", "family": "nvidia/new",
@@ -237,34 +243,43 @@ class CouncilV51Test(unittest.TestCase):
         ]})
         _write_json(self.home, "reliability.json", {})
         _write_json(self.home, "not_free.json", {
-            "nvidia/old": {"reason": "antiga", "ts": now - 40 * 3600},   # 40h > TTL 24h
-            "nvidia/new": {"reason": "recnte", "ts": now - 3600},        # 1h < TTL
+            "nvidia/old": {"reason": "rodada anterior", "ts": now - 3 * 3600},
+            "nvidia/new": {"reason": "esta rodada", "ts": now - 3500},
         })
-        reserves = self.council.load_reserves(set(), limit=12)
-        models = [r.model for r in reserves]
-        self.assertIn("nvidia/old", models)   # expirada -> não bloqueia
-        self.assertNotIn("nvidia/new", models)  # vigente -> bloqueia
+        models = [r.model for r in self.council.load_reserves(set(), limit=12)]
+        self.assertIn("nvidia/old", models)
+        self.assertNotIn("nvidia/new", models)
 
-    def test_d2_ttl_configuravel(self):
-        """COUNCIL_NOT_FREE_TTL_S=0 desativa o bloqueio por not_free."""
+    def test_d2_catalogo_sem_data_nao_bloqueia(self):
+        """Catálogo sem generated_at: não há rodada para amarrar o not_free — nada bloqueia."""
         _write_config(self.home, BASE_CONFIG)
-        now = time.time()
         _write_json(self.home, "catalog.json", {"models": [
             {"source": "nvidia", "model": "nvidia/x", "family": "nvidia/x",
              "capabilities": {"reasoning": 90}},
         ]})
         _write_json(self.home, "reliability.json", {})
-        _write_json(self.home, "not_free.json", {
-            "nvidia/x": {"reason": "recnte", "ts": now - 60},
+        _write_json(self.home, "not_free.json", {"nvidia/x": {"reason": "r", "ts": time.time()}})
+        self.assertIn("nvidia/x", [r.model for r in self.council.load_reserves(set(), limit=12)])
+
+    def test_d3_pool_testa_o_catalogo_atual(self):
+        """pool.py sonda o que o catálogo atual oferece (não o histórico de reliability.json):
+        fica de fora só o recusado por plano nesta rodada, fonte sem endpoint e a blocklist."""
+        now = time.time()
+        _write_json(self.home, "catalog.json", {"generated_at": _iso(now - 600), "models": [
+            {"source": "nous", "model": "stepfun/step-3.7-flash:free", "family": "stepfun/step-3.7-flash"},
+            {"source": "openrouter", "model": "a/failed-before:free", "family": "a/failed-before"},
+            {"source": "google", "model": "gemini-4-neon", "family": "gemini-4-neon"},
+            {"source": "openai-codex", "model": "gpt-x", "family": "gpt-x"},
+        ]})
+        _write_json(self.home, "reliability.json", {
+            "openrouter::a/failed-before": {"fails": 7, "last_ok": None, "samples": 7},
+            "nous::old/family-only": {"fails": 0, "last_ok": "2026-11-01T00:00:00+00:00", "samples": 3},
         })
-        os.environ["COUNCIL_NOT_FREE_TTL_S"] = "0"
-        try:
-            c = _reload_council(self.home)
-            reserves = c.load_reserves(set(), limit=12)
-            self.assertIn("nvidia/x", [r.model for r in reserves])
-        finally:
-            os.environ.pop("COUNCIL_NOT_FREE_TTL_S", None)
-            self.council = _reload_council(self.home)
+        _write_json(self.home, "not_free.json", {"gemini-4-neon": {"reason": "limit 0", "ts": now}})
+        import pool
+        importlib.reload(pool)
+        self.assertEqual(pool.pool_targets(), [("nous", "stepfun/step-3.7-flash:free"),
+                                               ("openrouter", "a/failed-before:free")])
 
     # ------------------------------------------------------------ Teste E ---
     def _run_testa(self, source, model, response=None, exc=None):

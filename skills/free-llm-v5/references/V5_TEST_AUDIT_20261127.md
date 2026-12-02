@@ -18,6 +18,13 @@ foram escritos para outra API: em `1e93fd6` davam 2 falhas + 2 erros (49 testes)
 | B3 | **Parcial**: `warn_empty_moa_references(count)` existia (merge `75417e8`); o teste a chamava sem argumento e esperava outro texto | `TypeError: warn_empty_moa_references() missing 1 required positional argument: 'count'` |
 | B4 | **Defeito real**: família reprovada voltava a ser escolhida como ref do MoA | `AssertionError: 'tencent/hy4-flash-20261116' unexpectedly found in {...}` |
 
+## 0c. V5.2.9 (main, 02/12)
+
+Seletor sha256 `4ff6da765418759c73e2742494c20983d8b21c2a07f99cee1e97c4e0fe97a3b0`, banner `5.2.9`. `mark_not_free` mantém todas as recusas por plano da
+rodada em `not_free.json` (antes só a última sobrevivia com TTL 0). Teste novo em
+`T14V528CatalogFreshness`; contra a 5.2.8: `FAILED (failures=1)` (`['gemini-4-argon']` em vez das
+três). Suíte: `Ran 89 tests` — `OK (expected failures=1)`. Council 1.6.0 publicado junto.
+
 ## 0b. V5.2.8 (branch `fix/v5.2.8`, 02/12)
 
 Seletor sha256 `5d5835344e395a0e11f7772d722de408a9d4d5b597af971cf6477f5da010aa2d`, banner `5.2.8`. Sem quarentena entre rodadas (nem desconto por falhas
@@ -184,7 +191,8 @@ reformatação, e o log apontou o backup num caminho que o Hermes já tinha movi
 
 - V5.2.6: publicada (main `c4e5769`) e instalada em 01/12 23:34; sem pendências.
 - V5.2.7: publicada (main `f724e67`), instalada e rodada em produção (02/12 02:00).
-- V5.2.8: rodada real pendente — a primeira é o cron seguinte à instalação.
+- V5.2.8: publicada (main `469016e`) e instalada em 02/12 08:42.
+- V5.2.9: rodada real pendente — a primeira é o cron seguinte à instalação.
 
 ## 9. Referências
 

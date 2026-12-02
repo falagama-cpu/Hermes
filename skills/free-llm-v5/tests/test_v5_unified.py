@@ -1240,6 +1240,17 @@ class T14V528CatalogFreshness(Base):
         m = self.sel.enrich({"id": "acme/x:free", "description": "text-to-video generation"}, "nous")
         self.assertFalse(self.sel.base_eligible(m))
 
+    def test_not_free_keeps_every_refusal_of_the_round_and_drops_older_rounds(self):
+        import time as _t
+        nf = self.home / "model-selector" / "not_free.json"
+        nf.write_text(json.dumps({"rodada/anterior": {"reason": "x", "ts": _t.time() - 8 * 3600}}))
+        self.sel._ROUND_STARTED_AT = _t.time()
+        for mid in ("gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"):
+            self.sel.mark_not_free({"_model_id": mid}, "google: fora do free tier (limit 0)")
+        self.assertEqual(sorted(json.loads(nf.read_text())),
+                         ["gemini-4-argon", "gemini-4-carbon", "gemini-4-neon"])
+        self.assertEqual(self.sel._load_not_free(), {})   # rodada seguinte começa sem exclusões
+
 
 CONFIG_WITH_COMMENTS = """\
 # cabeçalho do usuário: não pode sumir

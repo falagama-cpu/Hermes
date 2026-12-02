@@ -173,13 +173,23 @@ NOT_FREE_FILE = STATE_DIR / "not_free.json"
 NOT_FREE_TTL_S = int(os.environ.get("HERMES_NOT_FREE_TTL_S", "0"))
 
 
-def _load_not_free() -> Dict[str, Any]:
+# Início da rodada em curso (run() reinicia). V5.2.8: recusas gravadas nesta rodada ficam
+# todas em not_free.json (o council lê o arquivo para a reserva); as de rodadas anteriores saem.
+_ROUND_STARTED_AT = time.time()
+
+
+def _read_not_free() -> Dict[str, Any]:
     try:
         data = json.loads(NOT_FREE_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _load_not_free() -> Dict[str, Any]:
+    """Exclusões que valem no INÍCIO da rodada: só as dentro do TTL (0 = nenhuma)."""
     now = time.time()
-    return {k: v for k, v in data.items() if now - v.get("ts", 0) < NOT_FREE_TTL_S}
+    return {k: v for k, v in _read_not_free().items() if now - v.get("ts", 0) < NOT_FREE_TTL_S}
 
 
 # V5.2.2 — R9: --dry-run é estritamente read-only. run() liga READ_ONLY antes de
@@ -216,7 +226,8 @@ def _writes_blocked(what: str) -> bool:
 def mark_not_free(model: Optional[Dict[str, Any]], reason: str) -> None:
     if not model:
         return
-    data = _load_not_free()
+    data = {k: v for k, v in _read_not_free().items()
+            if v.get("ts", 0) >= _ROUND_STARTED_AT} | _load_not_free()
     data[model["_model_id"]] = {"reason": reason, "ts": time.time()}
     if _writes_blocked("not_free.json"):
         logging.warning("NÃO-FREE (dry-run, não persistido): %s — %s", model["_model_id"], reason)
@@ -3458,8 +3469,9 @@ def run(args: argparse.Namespace) -> int:
 
 def _run_round(args: argparse.Namespace) -> int:
     # R9 (V5.2.2): dry-run é read-only desde o primeiro I/O (inclusive o log).
-    global READ_ONLY
+    global READ_ONLY, _ROUND_STARTED_AT
     READ_ONLY = bool(args.dry_run)
+    _ROUND_STARTED_AT = time.time()
     setup_logging(args.verbose)
     load_dotenv(ENV_FILE)
 
@@ -4927,7 +4939,7 @@ else:
     # score_role, choose_main, choose_moa, choose_moa_references, choose_fallbacks e
     # fallback_score: implementações da infraestrutura, que chamam as globais acima.
 
-SELECTOR_VERSION = "5.2.8"
+SELECTOR_VERSION = "5.2.9"
 
 
 def main() -> int:

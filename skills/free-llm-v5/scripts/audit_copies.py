@@ -57,7 +57,9 @@ KNOWN = {
     "0000f91ba3cf786cf9dc2acf96d3cc45749cdd8b42f6ef931a442961fbfa1b3a":
         "V5.2.7 — GitHub main f724e67 (gravação preserva formatação; backup em backups/config/)",
     "5d5835344e395a0e11f7772d722de408a9d4d5b597af971cf6477f5da010aa2d":
-        "V5.2.8 — sem quarentena entre rodadas; modalidades declaradas decidem o filtro de texto",
+        "V5.2.8 — GitHub main 469016e (sem quarentena entre rodadas; filtro por modalidades)",
+    "4ff6da765418759c73e2742494c20983d8b21c2a07f99cee1e97c4e0fe97a3b0":
+        "V5.2.9 — not_free.json guarda todas as recusas da rodada (council lê o arquivo)",
 }
 UNKNOWN = "desconhecido — sha256 fora de KNOWN; marcadores abaixo NÃO aprovam a cópia"
 

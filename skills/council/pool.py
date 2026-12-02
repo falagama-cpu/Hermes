@@ -1,7 +1,8 @@
 """Health check + pool estendida de modelos livres para o council.
 
-Lê reliability.json/catalog.json do seletor V5, testa cada modelo confiável
-e devolve os que responderam de fato. Usado para dar diversidade real ao
+Lê o catalog.json da rodada atual do seletor free-llm V5 (o que os provedores
+oferecem agora), testa cada modelo e devolve os que responderam de fato. Falhas
+de rodadas anteriores (reliability.json) não contam — free-llm V5.2.8. Usado para dar diversidade real ao
 council quando o config.yaml tem só 4 slots e alguns estão em rate limit.
 """
 from __future__ import annotations
@@ -17,7 +18,8 @@ import time
 import httpx
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from council import HERMES_HOME, _load_profile_env, _chat_base_url  # noqa: E402
+from council import (HERMES_HOME, _active_not_free, _catalog_round_start,  # noqa: E402
+                     _chat_base_url, _load_profile_env, _read_json)
 
 _load_profile_env()
 
@@ -116,21 +118,24 @@ async def _testa(client: httpx.AsyncClient, source: str, model: str) -> dict:
     return rec
 
 
+def pool_targets() -> list[tuple[str, str]]:
+    """(fonte, modelo) do catálogo atual, sem o recusado por plano nesta rodada
+    (not_free.json), fontes sem endpoint aqui e a COUNCIL_POOL_BLOCKLIST."""
+    catalog = _read_json(SEL / "catalog.json")
+    models = catalog.get("models", []) if isinstance(catalog, dict) else []
+    not_free = _active_not_free(SEL / "not_free.json", _catalog_round_start(catalog))
+    alvos: list[tuple[str, str]] = []
+    for c in models:
+        source, model = str(c.get("source") or ""), str(c.get("model") or "")
+        if source in URLS and model and model not in not_free and model not in BLOCKLIST \
+                and (source, model) not in alvos:
+            alvos.append((source, model))
+    return alvos
+
+
 async def main() -> int:
-    rel = json.loads((SEL / "reliability.json").read_text(encoding="utf-8"))
-    confiaveis = sorted(
-        k for k, v in rel.items()
-        if v.get("fails", 1) == 0 and v.get("last_ok")
-    )
-
-    alvos = []
-    for k in confiaveis:
-        source, _, model = k.partition("::")
-        if source not in URLS or model in BLOCKLIST:
-            continue
-        alvos.append((source, model))
-
-    print(f"Testando {len(alvos)} modelos confiáveis...\n")
+    alvos = pool_targets()
+    print(f"Testando {len(alvos)} modelos do catálogo atual...\n")
     async with httpx.AsyncClient() as client:
         res = await asyncio.gather(*[_testa(client, s, m) for s, m in alvos])
 
