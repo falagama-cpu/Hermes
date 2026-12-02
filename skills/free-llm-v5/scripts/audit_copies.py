@@ -52,18 +52,31 @@ KNOWN = {
         "GitHub main 1e93fd6 (01/12) — B3, sem disjuntor",
     "9ccec568d75c5fd8fc47a6362d074a66dee5bd6a9e784f4df9d09547a5092d2d":
         "V5.2.5 — 1e93fd6 + disjuntor por fonte",
+    "33fc5cd345f5ad4d3fd5850304419225cb5d1ea22a02b8291c3f67f13d7f6022":
+        "V5.2.6 candidata — branch fix/v5.2.6 fa369f7 (não publicada; LIVE pendente)",
 }
+UNKNOWN = "desconhecido — sha256 fora de KNOWN; marcadores abaixo NÃO aprovam a cópia"
 
+# Marcadores da correção EFETIVA de cada item (não da tentativa antiga). Até a V5.2.5,
+# `filter_preserved_refs` existia mas B2 continuava aberto (refs antigas gravadas sem probe),
+# e `_MOA_REFS_WARNED` é a flag do B3, não do B4 — usá-los marcava B2/B4 como presentes.
 FEATURES = [
     ("B1  finish_reason=length aceito c/ total_tokens>prompt", r"total_tokens > prompt_tokens"),
-    ("B2  filter_preserved_refs()", r"def filter_preserved_refs"),
-    ("B3  warn_empty_moa_references()", r"def warn_empty_moa_references"),
-    ("B4  _MOA_REFS_WARNED", r"_MOA_REFS_WARNED"),
+    ("B2  refs antigas do MoA revalidadas por probe (5.2.6)", r"def legacy_ref_candidates"),
+    ("B3  warn_empty_moa_references(count)", r"def warn_empty_moa_references"),
+    ("B3  aviso conta só refs aprovadas (5.2.6)", r"MOA_NO_REFS_WARNING\s*="),
+    ("B4  família reprovada bloqueada em todos os caminhos (5.2.6)", r"def family_rejected"),
+    ("B5  busca progressiva de fallbacks (5.2.6)", r"def select_fallbacks"),
+    ("B8  Cloudflare 4006 desliga a fonte (5.2.6)", r"account_quota=True"),
+    ("B10 registro único de probes da rodada (5.2.6)", r"_ROUND_PROBES"),
+    ("S1  begin_round/end_round (5.2.6)", r"def begin_round"),
+    ("I4  gate final antes de gravar (5.2.6)", r"def final_probe_gate"),
     ("A14 Google 429 não aprova probe", r'_source"\] == "google" and status == 429'),
     ("R1  fail-closed (SelectionAborted)", r"class SelectionAborted"),
     ("5.2.5 disjuntor por fonte", r"_ROUND_DEAD_SOURCES"),
     ("5.2.5 não-free não gasta tentativa", r"def _counts_as_attempt"),
-    ("5.2.5 MOA ignora família reprovada como MAIN", r'final_moa\["_family"\] not in dead_families'),
+    ("5.2.5 MOA ignora família reprovada como MAIN",
+     r'final_moa\["_family"\] not in dead_families|_blocked_reason\(final_moa'),
 ]
 BREAKER = "5.2.5 disjuntor por fonte"
 KEYS = ["ARTIFICIAL_ANALYSIS_API_KEY", "OPENROUTER_API_KEY", "NVIDIA_API_KEY", "NOUS_API_KEY",
@@ -161,15 +174,25 @@ def analyze(text: str) -> dict:
     return res
 
 
+def identify(data: bytes) -> dict:
+    """Identidade de uma cópia: SÓ o sha256 em KNOWN identifica a versão. Marcadores de
+    texto indicam o que a cópia contém, mas nunca promovem uma cópia desconhecida (cópia
+    editada, parcial ou de outra origem) a uma versão conhecida."""
+    digest = sha(data)
+    a = analyze(data.decode("utf-8", "replace"))
+    a.update(sha256=digest, known=KNOWN.get(digest), identity=KNOWN.get(digest, UNKNOWN))
+    return a
+
+
 def show_copy(label, path, gh_sel):
     data = read(path)
     if data is None:
         return None
-    digest = sha(data)
+    a = identify(data)
+    digest = a["sha256"]
     text = data.decode("utf-8", "replace")
-    a = analyze(text)
     print(f"\n  [{label}] {path}")
-    print(f"    sha256 {digest[:16]}…  {KNOWN.get(digest, 'desconhecido')}")
+    print(f"    sha256 {digest[:16]}…  {a['identity']}")
     print(f"    {a['lines']} linhas | SELECTOR_VERSION {a['version']} | PROBE_MAX_ATTEMPTS={a['probe_max']}"
           f" | NOT_FREE_TTL_S={a['not_free_ttl']}")
     for f, ok in a["features"].items():
@@ -184,7 +207,7 @@ def show_copy(label, path, gh_sel):
             rem = sum(1 for l in d if l.startswith("-") and not l.startswith("---"))
             print(f"    ≠ difere do GitHub main: +{add} / -{rem} linhas")
             a["diff_vs_github"] = {"added": add, "removed": rem}
-    a.update(path=str(path), sha256=digest, known=KNOWN.get(digest))
+    a.update(path=str(path))
     return a
 
 

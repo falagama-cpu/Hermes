@@ -35,3 +35,11 @@
 
 ## Referência
 Ver `references/V5_TEST_AUDIT.md` e `references/V5_TEST_STRATEGY.md` para detalhes de testes.
+
+## Errata (2026-12-01)
+
+A seção "Status 2026-11-27" acima é histórica e está **incorreta** para B2-B4: `_preserved` e
+os testes citados nunca existiram em nenhum commit; B2 e B4 eram defeitos reais sem correção e
+B1 era só incompatibilidade do teste com `validate_chat_completion(raw: bytes)`. Classificação
+real e correções da V5.2.6 (validadas só offline; LIVE pendente):
+`references/V5_TEST_AUDIT_20261127.md`.

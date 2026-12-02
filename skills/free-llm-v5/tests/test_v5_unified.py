@@ -941,8 +941,9 @@ class T12V526Interactions(Base):
 
     # --- B5 / B4 / B6 / B8 no dia real -----------------------------------------------------
     def test_c6_live_day_fills_all_fallbacks(self):
-        """B5: com os vereditos reais de 01/12 a V5.2.3/5.2.5 abortava (exit 3) com 16 rotas
-        aprováveis nunca sondadas. Agora completa os 3 fallbacks, todos aprovados."""
+        """B5: no dia real de 01/12 a V5.2.3 abortou (exit 3, rodada LIVE) e, com os mesmos
+        vereditos offline, a V5.2.5 grava só 2 fallbacks e sonda uma rota 2x. Agora completa
+        os 3 fallbacks, todos aprovados."""
         rc, calls, cfg, *_ = self.run_live(lambda m, c: self.live(m), dict(self.BASE_CFG))
         self.assertEqual(rc, 0)
         fbs = cfg["fallback_providers"]

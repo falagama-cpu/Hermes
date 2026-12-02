@@ -1,7 +1,7 @@
 ---
 name: free-llm-v5
 description: "Use when installing, running or auditing the free-LLM selector V5 (single file)."
-version: 2.2.0
+version: 2.3.0
 author: falagama-cpu
 license: MIT
 platforms: [linux, macos, windows]
@@ -76,6 +76,11 @@ do MAIN/MOA. Rollback para a seleção V5.1 original: `HERMES_V5_SELECTION=5.1`.
   refs) precisa ter regra de free conhecida (`_free_reason`) E ter passado no probe nesta
   execução — o probe é o que detecta pago (Google 429 `limit: 0`, Cloudflare 5035). Senão,
   exit `4` sem gravar. `--skip-probe` numa execução real também bloqueia.
+- **Barreira final (V5.2.6, `final_probe_gate`):** depois do filtro free, o config que SERIA
+  gravado é varrido inteiro (`_selector_entries`: `model.default`, `moa.aggregator`,
+  `moa.reference_models`, `moa.presets.default` aggregator/refs, `auxiliary.moa_aggregator`/
+  `moa_reference`, `fallback_providers`). Cada entrada precisa resolver para uma rota do pool
+  APROVADA no probe desta rodada; senão exit `4` sem gravar (em `--dry-run` só avisa).
 - **Trava de auditoria:** sem benchmark da Artificial Analysis atual (API ou cache < 24h) e
   com menos de 5 modelos do pool com nota, o seletor NÃO grava o `config.yaml` e sai com `4`.
   Configure `--failure-deliver` no job para receber o alerta (ex.: `telegram:<chat_id>`).
@@ -87,22 +92,43 @@ do MAIN/MOA. Rollback para a seleção V5.1 original: `HERMES_V5_SELECTION=5.1`.
   (peso 0,5 se `supported`, 0,25 se `estimated`). Opcional: se falhar, segue só com a AA.
   A trava conta a cobertura somada, mas exige a AA atual. Licença CC BY-NC 4.0
   ("Data from BenchLM.ai"); uso comercial exige licença da BenchLM.
-- `tests/test_v5_unified.py` + `tests/fixtures/pool_20261126.json` — testes offline (59; 1 expected failure; em 1e93fd6 as 4 de `T8V524Corrections`
-  falham — ver B3/B4 abaixo). `T11SourceBreaker` cobre o
-  disjuntor: unidade do `probe_ok` e rodadas completas em `--dry-run` (pane do Google, Gemini pagos,
-  tudo fora do ar = exit 3). No seletor sem disjuntor as duas primeiras abortam com exit 3.
+- `tests/test_v5_unified.py` + `tests/fixtures/pool_20261126.json` + `tests/fixtures/live_20261201.json`
+  — testes offline, sem rede (V5.2.6: 79, todos passam; a única expected failure é o defeito A1
+  da seleção V5.1, mantida só como rollback). `T8V524Corrections` cobre B1-B4 na API real;
+  `T11SourceBreaker` cobre o disjuntor (pane do Google, Gemini pagos, tudo fora do ar = exit 3);
+  `T12V526Interactions` (16) cobre B2-B10 e suas interações sobre o dia real de 01/12/2026.
+  Teste offline não é validação LIVE: a LIVE da V5.2.6 (dry-run, 01/12 23:21) está registrada
+  em `references/V5_TEST_AUDIT_20261127.md` §4; gravação real e restart não foram exercitados.
+- `tests/test_round_invariants.py` — 200 rodadas completas com resultados de probe sorteados
+  (sementes fixas; `SEED=n` reproduz uma): nada gravado sem aprovação, nenhuma rota sondada 2x,
+  teto de probes, abort sem tocar o estado, família reprovada nunca gravada, uma família por papel.
+- `tests/test_audit_tools.py` — testes de `audit_copies.py`, `critico_fallbacks.py` e do runner.
+- `scripts/critico_fallbacks.py` — teste crítico offline: execução real (`--cron-mode`) com só
+  MAIN e MOA aprovados; exige exit 3 e estado do HOME intacto. Usa o `probe_ok` real (só a camada
+  HTTP é falsa), pool do fixture, HOME temporário próprio; não lê perfis do Hermes.
+- `scripts/validation_runner.py` — auditoria contínua OFFLINE: roda as verificações (ambiente,
+  compilação, suítes, invariantes, mutantes, ferramentas, comparação com a V5.2.5, docs, produção
+  intocada), reutiliza só o que não mudou, registra falhas com ID estável e gera
+  `FINAL_REPORT.md` + `state.json` no `--state-dir` (fora de `~/.hermes`). LIVE, instalação e
+  push ficam sempre BLOCKED; `--live-evidence DIR` confere uma LIVE feita com autorização (aí a
+  etapa LIVE fica SKIPPED com justificativa, nunca PASS). `python3 scripts/validation_runner.py --state-dir DIR [--list]`.
 - `references/V5_TEST_AUDIT.md` — auditoria de testes, defeitos A1-A13 e correções V5.2.
+- `references/V5_TEST_AUDIT_20261127.md` — classificação corrigida de B1-B4 e evidências da V5.2.6.
 - `references/V5_*.md` (demais) — documentação histórica do desenho "integrated".
 - `references/adding-a-source.md`, `benchmark-sources.md`, `public-publishing.md` — como adicionar
 uma fonte, fontes de benchmark avaliadas e checklist de publicação (herdados da V4, valem para a V5).
 - `references/V5_TEST_STRATEGY.md` — estratégia de testes unitários, mocks e casos críticos.
-- `references/LIVE_V5_2_3_REPORT.md` — resultados da rodada LIVE (bugs B1-B6, v5.2.3 verdict).
+- `references/LIVE_V5_2_3_REPORT.md` — rodada LIVE V5.2.3 de 26/11 (bugs B1-B4); a seção
+  "Status 2026-11-27" é histórica e tem errata no próprio arquivo.
 - `scripts/audit_copies.py` — auditoria SOMENTE LEITURA entre máquinas: acha as cópias do
   seletor (skill e `<perfil>/scripts/` de cada perfil, clone git), mostra sha256 e quais
   correções existem (B1-B4, A14, disjuntor), compara com o GitHub main, estado do git
   (não enviados/não commitados), cron, último log e chaves presentes (nunca valores).
   `python3 scripts/audit_copies.py [--repo CLONE] [--tests] [--json out.json]`.
-  Atualize o dicionário `KNOWN` com o sha256 de cada versão publicada.
+  Atualize o dicionário `KNOWN` com o sha256 de cada versão publicada. Só o sha256 identifica a
+  versão: uma cópia fora de `KNOWN` aparece como "desconhecido" mesmo com todos os marcadores.
+  Os marcadores B2/B4 procuram a correção efetiva da 5.2.6 (`legacy_ref_candidates`,
+  `family_rejected`); até a 5.2.5 eles aparecem ausentes, como de fato estavam.
   Para entregar a uma máquina só-CLI do usuário: mande o arquivo como bloco
   `cat > arquivo.py <<'EOF' ... EOF` em texto puro + o `sha256sum` esperado, e diga para colar
   no shell (não no chat do Hermes). Colado no chat, o markdown come os `__` (`__name__` vira
@@ -194,7 +220,7 @@ Ao transformar um relatório LIVE em patch, primeiro localize os alvos pelo sím
 que será editado; números de linha mudam entre cópias e versões. Use, por exemplo:
 
 ```bash
-grep -n "def validate_chat_completion\|def filter_preserved_refs\|_ROUND_REJECTED_FAMILIES" \
+grep -n "def validate_chat_completion\|def select_moa_references\|def select_fallbacks\|def final_probe_gate\|_ROUND_REJECTED_FAMILIES" \
   scripts/hermes-free-model-selector-v5.py
 ```
 
@@ -204,22 +230,75 @@ preservadas sem prova nesta rodada, MoA sem referências e família rejeitada qu
 sondada de novo. Não reporte uma correção como concluída sem executar o teste offline relevante;
 se a rodada LIVE estiver pendente, registre-a como pendente em vez de inferir aprovação.
 
-## Correções implementadas (V5.2.4)
+## Histórico B1-B4 (corrigido na V5.2.6)
 
-### B1 — Falso negativo Gemini `finish_reason=length` com `usage=0`
-- Em 2026-11-27: `validate_chat_completion()` agora aceita `total_tokens > prompt_tokens` como evidência de geração, evitando rejeição de modelos que truncam mas geram conteúdo.
+A versão anterior desta seção (e `V5_TEST_AUDIT_20261127.md`) dava B1-B4 como "implementados" e
+citava testes e um flag `_preserved` que não existiam em nenhum commit. Estado real:
 
-### B2 — REF não testada preservada sem marcação  
-- Em 2026-11-27: `filter_preserved_refs()` agora retorna apenas refs com `_preserved: true` no modelo; refs sem probe são descartadas em vez de usadas como fallback passivo.
+- **B1 — defeito do TESTE, não do seletor.** A aceitação de `finish_reason=length` com
+  `usage.total_tokens > prompt_tokens` está em `validate_chat_completion` desde `08fe98d` (V5.2.4).
+  O teste vindo da branch WIP chamava `validate_chat_completion(response, model)`; a API real é
+  `validate_chat_completion(raw: bytes) -> (ok, motivo)` → `TypeError`. Reescrito na V5.2.6 com o
+  corpo real (saneado) do `gemini-2.5-flash` da LIVE de 01/12; passa na 5.2.5 e na 5.2.6.
+- **B2 — defeito real** (refs antigas do MoA gravadas sem probe). Corrigido na V5.2.6 (abaixo).
+- **B3 — parcial em `1e93fd6`:** `warn_empty_moa_references(count)` existia, mas o teste WIP a
+  chamava sem argumento (`TypeError`) e esperava outro texto. Aviso e testes corrigidos na V5.2.6.
+- **B4 — defeito real:** família reprovada voltava como ref do MoA. Corrigido na V5.2.6.
+- `SELECTOR_VERSION` ficou `"5.2.3"` nos commits "V5.2.4"; identifique cópias pelo sha256.
 
-### B3/B4 — aviso de MoA sem references / REF sondado duas vezes
-- B3: `warn_empty_moa_references(count)` + `_MOA_REFS_WARNED` entraram no merge 75417e8
-  (avisa uma vez por rodada quando há menos refs que `MOA_REFERENCE_COUNT`).
-- B4: sem correção no código. Os testes `T8V524Corrections` vieram da branch WIP e foram
-  escritos para outra API: em 1e93fd6, B1 e B3 dão TypeError (assinatura diferente) e B2/B4
-  falham por comportamento. Não afirme B1-B4 como cobertos por teste até essa classe passar.
-- `SELECTOR_VERSION` ficou `"5.2.3"` nos commits "V5.2.4" (só a 5.2.5 atualizou o banner) —
-  identifique a cópia pelo sha256/recursos presentes (`scripts/audit_copies.py`), não pelo banner.
+## Correções V5.2.6 (seletor `33fc5cd345f5ad4d…`, banner `5.2.6`)
+
+Validadas offline (79 testes + invariantes) e numa LIVE **dry-run** em 01/12 23:21 (rc 0, 13
+probes, todos os 7 papéis propostos aprovados no probe). Gravação real, restart do gateway e cron
+**não** foram exercitados: instalação e push estão **pendentes** de autorização.
+
+- **Registro único de probes da rodada** (`_ROUND_PROBES`, chave `(fonte, model_id)`): dentro de
+  `run()` cada rota é sondada no máximo uma vez; a 2ª consulta devolve o resultado registrado
+  sem rede e sem tocar disjuntor, confiabilidade ou relatório. É também a prova do gate final.
+- **S1:** `run()` = `begin_round()` → `_run_round()` → `end_round()` (em `finally`).
+  `begin_round` zera todo o estado de rodada, inclusive `_PROBE_PASSED`, `_PROBE_CACHE`,
+  `_MOA_REFS_WARNED` e o contador de probes; fora de `run()` o registro é `None`.
+- **B2:** `select_moa_references` sonda primeiro as refs novas (ranking, até 6 levas); havendo vaga
+  (D1), as refs antigas viram candidatas adicionais. `legacy_ref_candidates` faz a união de
+  `moa.reference_models` e `moa.presets.default.reference_models` sem repetir rota; ref fora do
+  pool atual é excluída (sem rota para sondar). Cada antiga é sondada uma vez (ou reaproveitada
+  do registro): aprovada fica, reprovada sai. `apply_config` grava a MESMA lista aprovada nos dois
+  lugares; lista vazia substitui as refs antigas. `--skip-probe` (só dry-run) não sonda.
+- **B3:** `warn_empty_moa_references(count)` recebe só o número de refs APROVADAS da lista final.
+  0 → `MOA_NO_REFS_WARNING` ("MoA sem modelos de referência aprovados. Agregador operará sem
+  referências."); parcial → aviso `N/M` distinto; completo ou `MOA_REFERENCE_COUNT=0` → nada.
+  Uma vez por rodada.
+- **B4:** família reprovada em qualquer probe da rodada (`_ROUND_REJECTED_FAMILIES`, guardada em
+  forma canônica) não volta em nenhum papel: `_alive` (toda re-seleção), `_blocked_reason`
+  (fallbacks e refs, antes do probe) e `choose_moa_references` (filtro próprio). A comparação usa
+  `canonical_family`, então alias e a mesma família em outro provedor também ficam de fora.
+- **B5:** `select_fallbacks` sonda a seleção inicial e, enquanto houver vaga, re-seleciona em levas
+  (perfis vagos, diversidade calculada sobre os já aprovados) entre os candidatos vivos ainda não
+  tentados, até preencher `FALLBACK_COUNT` ou esgotar. Falha da FONTE (sem credencial, cota da
+  conta, fonte desligada, teto) não consome a família, que pode ter outra rota. Exit 3 só com zero
+  fallbacks aprovados; menos de 3 aprovados gera aviso e grava só os aprovados.
+- **B6:** MOA que coincide com a família do MAIN, família morta ou fonte desligada é re-selecionado
+  SEM probe, sem gastar tentativa e sem marcar a família do MAIN como reprovada.
+- **B8:** Cloudflare 4006 (cota diária da CONTA) marca `account_quota` e desliga a Cloudflare no
+  resto da rodada. 403/400 de um modelo `@cf/*` específico continuam reprovando só aquele modelo.
+- **B9:** o preenchimento de fallback legado sem probe foi removido. Legado do config que está no
+  pool concorre como qualquer candidato (sem prioridade, D2) e só entra se aprovar no probe.
+- **B10:** só resposta HTTP nova conta: replay do registro, replay do cache Google, fonte sem
+  credencial e Codex (sem chamada HTTP) não incrementam disjuntor nem confiabilidade. O warm-up
+  pós-seleção também não registra confiabilidade para resultado `cached` (D4).
+- **Tentativas:** só reprovação do MODELO gasta tentativa do papel (`_counts_as_attempt`); não
+  gastam: não-free, sem credencial, cota da conta, fonte desligada, teto de probes.
+
+### Decisões (D1-D6)
+
+| # | Decisão | Onde |
+|---|---|---|
+| D1 | Refs antigas entram como candidatas depois das novas, também quando já há 1 nova aprovada | `select_moa_references` |
+| D2 | Fallback legado sem prioridade de ordem: ranking normal | `select_fallbacks` |
+| D3 | Teto de chamadas HTTP de probe por rodada: `HERMES_PROBE_BUDGET` (padrão 40). Atingido = "esgotado": não sonda mais, aborta só se faltar papel obrigatório, nunca grava não sondado | `probe_ok` |
+| D4 | Warm-up do Google reaproveita o cache do probe sem registrar confiabilidade de novo | `run_warmups` |
+| D5 | `HERMES_MOA_REFERENCE_COUNT=0` = "não mexe": refs não são sondadas nem reescritas e ficam fora do gate final. **Risco:** nesse modo refs antigas não testadas permanecem no config | `apply_config`, `final_probe_gate` |
+| D6 | Fonte sem credencial: desligada na rodada, sem contar no disjuntor e sem reprovar a família | `probe_ok` |
 
 ## Disjuntor por fonte (V5.2.5)
 
@@ -229,6 +308,8 @@ se a rodada LIVE estiver pendente, registre-a como pendente em vez de inferir ap
 - Reprovação por "não é free" (Google `limit 0`, Cloudflare 5035) não conta para o disjuntor nem
   gasta tentativa do papel (log: "não é free — descartado sem gastar tentativa").
 - MOA não pode ser uma família já reprovada como MAIN na rodada.
+- V5.2.6: independentemente de `HERMES_BREAKER_SOURCES`, falta de credencial (D6) e Cloudflare
+  4006 (B8) desligam a fonte na hora; só resposta HTTP nova incrementa o contador (B10).
 - Motivo: sem isso, com `GOOGLE_API_KEY` os Gemini (nota AA alta, quase todos pagos/503/timeout)
   esgotavam as 8 tentativas e a rodada abortava com exit 3 em toda execução.
 - O cron roda a cópia em `<perfil>/scripts/`: após editar o seletor na skill, copie para lá
