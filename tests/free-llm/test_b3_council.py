@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fase B3 - council: swap-on-429 + provider-dedup de reserves (isolado, sem rede).
 
-Verifica (cópia isolada de skills/council/council.py):
+Verifica (skills/council/council.py do repo, importado num HERMES_HOME temporário):
   - pick_reserve nunca devolve um reserva do MESMO provider que falhou
   - load_reserves exclui modelos em quarentena (fails>=3) e not_free
   - _chat: 429 sobe a falha 1x (swap imediato, sem backoff); 500 ainda retria; 200 ok
@@ -10,14 +10,14 @@ import asyncio, json, os, sys, importlib.util, tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent            # fixtures: skills/council/council.py
+ROOT = Path(__file__).resolve().parent            # tests/free-llm/ (council: <repo>/skills/council/)
 CHOME = Path(tempfile.mkdtemp(prefix="t_b3_council_"))
 (CHOME / "model-selector").mkdir(parents=True, exist_ok=True)
 os.environ["HERMES_HOME"] = str(CHOME)
 for k in ("NOUS_API_KEY","OPENROUTER_API_KEY","CLOUDFLARE_API_TOKEN"):
     os.environ[k] = "fk"
 os.environ["CLOUDFLARE_ACCOUNT_ID"] = "acc"
-sys.path.insert(0, str(ROOT / "skills" / "council"))  # resolve imports do council (se houver)
+sys.path.insert(0, str(ROOT.parent.parent / "skills" / "council"))  # resolve imports do council (se houver)
 
 # config.yaml zeroed (sem moa/fallbacks) + stubs de estado
 (CHOME / "config.yaml").write_text(
@@ -35,7 +35,7 @@ sys.path.insert(0, str(ROOT / "skills" / "council"))  # resolve imports do counc
     ]
 }))
 
-CSCRIPT = ROOT / "skills" / "council" / "council.py"
+CSCRIPT = ROOT.parent.parent / "skills" / "council" / "council.py"
 spec = importlib.util.spec_from_file_location("council_b3", CSCRIPT)
 council = importlib.util.module_from_spec(spec)
 sys.modules["council_b3"] = council   # dataclass exige o módulo registrado
@@ -113,7 +113,7 @@ if httpx:
 
     async def run_200():
         calls["n"] = 0
-        t = await council._chat(FakeClient(200), m_or, [{"role":"user","content":"q"}], retries=3)
+        t, _usage = await council._chat(FakeClient(200), m_or, [{"role":"user","content":"q"}], retries=3)  # V5.1: (texto, usage)
         return t, calls["n"]
     t200, n200 = asyncio.run(run_200())
     check("C3.200_returns_text", t200 == "hi" and n200 == 1, f"text={t200!r} calls={n200}")

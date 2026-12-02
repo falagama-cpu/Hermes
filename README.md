@@ -5,7 +5,7 @@ Funcionam em **Linux, macOS e Windows**. Guia de instalação completo: [`INSTAL
 
 | Skill | O que faz |
 |---|---|
-| [`free-llm-v5`](skills/free-llm-v5/SKILL.md) | Um job de cron escolhe o modelo principal (MAIN), o MoA (aggregator + reference models) e 3 fallbacks **somente entre modelos gratuitos** de OpenRouter, NVIDIA NIM, Nous Portal, Cloudflare Workers AI, Google AI Studio (Gemini) e OpenAI via login ChatGPT, ranqueados pelos benchmarks da [Artificial Analysis](https://artificialanalysis.ai), e grava no `config.yaml` do perfil. Arquivo único, seleção determinística (V5.2), 31 testes offline e [auditoria](skills/free-llm-v5/references/V5_TEST_AUDIT.md). Substitui a antiga `free-llm` (V4). |
+| [`free-llm-v5`](skills/free-llm-v5/SKILL.md) | Um job de cron escolhe o modelo principal (MAIN), o MoA (aggregator + reference models) e 3 fallbacks **somente entre modelos gratuitos** de OpenRouter, NVIDIA NIM, Nous Portal, Cloudflare Workers AI, Google AI Studio (Gemini) e OpenAI via login ChatGPT, ranqueados pelos benchmarks da [Artificial Analysis](https://artificialanalysis.ai), e grava no `config.yaml` do perfil. Arquivo único, seleção determinística (V5.2.8), 88 testes offline e [auditoria](skills/free-llm-v5/references/V5_TEST_AUDIT_20261127.md). |
 | [`council`](skills/council/SKILL.md) | Conselho de LLMs: os modelos do perfil respondem em paralelo, ranqueiam as respostas uns dos outros de forma anônima e um chairman sintetiza a resposta final. |
 
 ## Instalação rápida

@@ -970,7 +970,7 @@ def main(argv=None) -> int:
     ap.add_argument("--state-dir", type=Path, required=True)
     ap.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[3])
     ap.add_argument("--base", default="f724e67")     # V5.2.7 no main
-    ap.add_argument("--branch", default="fix/v5.2.8")
+    ap.add_argument("--branch", default="main")
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--force", action="store_true", help="não reutiliza nem retoma")
     ap.add_argument("--import-findings", type=Path)
