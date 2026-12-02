@@ -866,7 +866,7 @@ class T12V526Interactions(Base):
         m = next(x for x in LIVE_DAY["models"] if x["_model_id"] == model_id)
         return {"provider": m["_provider"], "model": m["_model_id"], "base_url": "x"}
 
-    def run_live(self, oracle, config, dry_run=False, budget=None):
+    def run_live(self, oracle, config, dry_run=False, budget=None, rel=None):
         """Rodada completa sem rede. oracle(model, calls) -> resultado do probe.
         Devolve (rc, calls, config_gravado|None, bytes_antes, bytes_depois, logs)."""
         from unittest import mock
@@ -888,7 +888,7 @@ class T12V526Interactions(Base):
         patches = [
             mock.patch.object(self.sel, "collect_models", return_value=self.models()),
             mock.patch.object(self.sel, "_load_not_free", return_value={}),
-            mock.patch.object(self.sel, "load_reliability", return_value={}),
+            mock.patch.object(self.sel, "load_reliability", return_value=copy.deepcopy(rel or {})),
             mock.patch.object(self.sel, "warmup_model", side_effect=fake_warmup),
             mock.patch.object(self.sel.aa_scores, "annotate", return_value=dict(
                 LIVE_DAY["aa_status"], total=len(LIVE_DAY["models"]))),
@@ -1191,6 +1191,54 @@ class T12V526Interactions(Base):
             self.assertEqual([m["_model_id"] for m in s._alive(pool, set())], ["b"])
         finally:
             s.end_round()
+
+
+class T14V528CatalogFreshness(Base):
+    """V5.2.8: o catálogo reflete o que o provedor oferece agora. Falha de rodada anterior não
+    tira modelo do pool (o servidor pode só estar sobrecarregado naquele horário), e modelo que
+    gera texto a partir de texto+imagem+vídeo não é descartado como "modelo de vídeo"."""
+
+    setUp = T12V526Interactions.setUp
+    models = T12V526Interactions.models
+    entry = T12V526Interactions.entry
+    run_live = T12V526Interactions.run_live
+    assert_invariants = T12V526Interactions.assert_invariants
+
+    def test_failures_from_previous_rounds_do_not_quarantine(self):
+        dead = {f"{m['_source']}::{m['_family']}": {"fails": 9, "ema_ms": None, "last_ok": None,
+                                                    "samples": 9} for m in self.models()}
+        ok = lambda m, calls: {"ok": True, "http_status": 200, "latency_ms": 100}
+        rc, calls, written, *_ , logs = self.run_live(
+            ok, {"model": {"default": "antes", "provider": "openrouter"}}, rel=dead)
+        self.assertEqual(rc, 0)
+        self.assertTrue(calls, "nenhum probe: modelos com falhas antigas ficaram de fora")
+        self.assertFalse([l for l in logs if "Quarentena" in l or "quarentena" in l], logs)
+        catalog = json.loads((self.home / "model-selector" / "catalog.json").read_text())
+        self.assertEqual(catalog["total"], len(self.models()))
+
+    def nous(self, mid, desc, inputs, outputs):
+        return self.sel.enrich({"id": mid, "context_length": 256000, "description": desc,
+                                "pricing": {"prompt": "0", "completion": "0"},
+                                "architecture": {"input_modalities": inputs,
+                                                 "output_modalities": outputs}}, "nous")
+
+    def test_text_output_model_with_video_input_is_eligible(self):
+        m = self.nous("stepfun/step-3.7-flash:free", "Multimodal: understands images and video.",
+                      ["text", "image", "video"], ["text"])
+        self.assertTrue(self.sel.base_eligible(m))
+
+    def test_declared_modalities_still_exclude_non_text_models(self):
+        cases = [("acme/clip-maker:free", ["text"], ["video"]),
+                 ("acme/painter:free", ["text"], ["image"]),
+                 ("acme/transcriber:free", ["audio"], ["text"]),
+                 ("acme/embed-large:free", ["text"], ["text"]),
+                 ("acme/llama-guard-5:free", ["text"], ["text"])]
+        for mid, i, o in cases:
+            self.assertFalse(self.sel.base_eligible(self.nous(mid, "", i, o)), mid)
+
+    def test_without_declared_modalities_the_terms_still_apply(self):
+        m = self.sel.enrich({"id": "acme/x:free", "description": "text-to-video generation"}, "nous")
+        self.assertFalse(self.sel.base_eligible(m))
 
 
 CONFIG_WITH_COMMENTS = """\

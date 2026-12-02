@@ -7,7 +7,7 @@ urlopen/httpmock injetados. Verifica:
   - 429 de cota (CF 4006 / Google limit:0) => quota_exhausted=True, sem falha
   - 401 => ok=False
   - probe_ok rejeita 429 e acumula fails em reliability (_REL)
-  - quarentena a >= REL_DEAD_FAILS falhas consecutivas
+  - falhas consecutivas acumulam em reliability (sem quarentena entre rodadas desde a V5.2.8)
   - 200 zera fails (reset)
   - atomic_write_yaml integridade + restore de backup em falha
 """
@@ -153,18 +153,19 @@ sel.probe_ok(M("nous","poolside/laguna-s-2.1:free","laguna-s"))  # ok
 e5 = sel._REL.get(_relkey(M("nous","poolside/laguna-s-2.1:free","laguna-s")))
 check("5.200_resets_fails", e5 is not None and e5.get("fails",0)==0, f"e5={e5}")
 
-# 6: quarentena a REL_DEAD_FAILS=3 falhas consecutivas (upstream), e modelo saudável não é quarantenado
+# 6: falhas consecutivas (upstream) acumulam no histórico; modelo saudável fica com 0.
+# V5.2.8: o histórico não tira o modelo da rodada seguinte (sem quarentena entre rodadas).
 reset(nous="429_up")
 m = M("nous","poolside/laguna-s-2.1:free","laguna-s")
 for i in range(3):
     sel._PROBE_CACHE.clear(); sel.probe_ok(m)
-check("6a.quarantined_after_3_upstream_429", sel.is_quarantined(sel._REL, m) is True, f"_REL={sel._REL.get(_relkey(m))}")
-# modelo 200 saudável não fica em quarentena
+check("6a.fails_accumulate_after_3_upstream_429", sel._REL.get(_relkey(m), {}).get("fails") == 3, f"_REL={sel._REL.get(_relkey(m))}")
+# modelo 200 saudável fica sem falhas
 reset({"nous":"200","or":"200"})
 good = M("openrouter","poolside/laguna-xs-2.1:free","laguna-xs")
 for i in range(3):
     sel._PROBE_CACHE.clear(); sel._be_ok(good) if hasattr(sel,'_be_ok') else sel.probe_ok(good)
-check("6b.healthy_model_not_quarantined", sel.is_quarantined(sel._REL, good) is False, f"_REL={sel._REL.get(_relkey(good))}")
+check("6b.healthy_model_has_no_fails", sel._REL.get(_relkey(good), {}).get("fails", 0) == 0, f"_REL={sel._REL.get(_relkey(good))}")
 
 # 7: atomic_write_yaml integridade + restore em falha
 tmpcfg = Path(sel.Hermes_appdir) if hasattr(sel,'Hermes_appdir') else None

@@ -18,6 +18,19 @@ foram escritos para outra API: em `1e93fd6` davam 2 falhas + 2 erros (49 testes)
 | B3 | **Parcial**: `warn_empty_moa_references(count)` existia (merge `75417e8`); o teste a chamava sem argumento e esperava outro texto | `TypeError: warn_empty_moa_references() missing 1 required positional argument: 'count'` |
 | B4 | **Defeito real**: família reprovada voltava a ser escolhida como ref do MoA | `AssertionError: 'tencent/hy4-flash-20261116' unexpectedly found in {...}` |
 
+## 0b. V5.2.8 (branch `fix/v5.2.8`, 02/12)
+
+Seletor sha256 `5d5835344e395a0e11f7772d722de408a9d4d5b597af971cf6477f5da010aa2d`, banner `5.2.8`. Sem quarentena entre rodadas (nem desconto por falhas
+antigas); filtro de LLM de texto pelas modalidades declaradas quando o catálogo as traz.
+
+| Suíte | Resultado |
+|---|---|
+| `test_v5_unified.py` | `Ran 88 tests` — `OK (expected failures=1)` (A1) |
+| `T14V528CatalogFreshness` | 4 testes; contra a 5.2.7: `FAILED (failures=3)` (o teste de termos sem modalidade já passava) |
+| Catálogos reais de 02/12 (`/v1/models` do Nous e do OpenRouter, `fetch_*` com HTTP simulado) | Nous 1 → 2 (`step-3.7-flash:free`); OpenRouter 9 → 11 (+4 multimodais com saída texto, −2 Lyria) |
+
+LIVE/rodada real da V5.2.8: **pendente** (a primeira é o cron seguinte à instalação).
+
 ## 0a. V5.2.7 (branch `fix/v5.2.7`, 02/12)
 
 Seletor sha256 `0000f91ba3cf786cf9dc2acf96d3cc45749cdd8b42f6ef931a442961fbfa1b3a`, banner `5.2.7`. Muda só a gravação: `atomic_write_yaml` preserva comentários,
@@ -30,7 +43,8 @@ ruamel faltar ou a releitura divergir) e `backup_config` grava em `backups/confi
 | `T13V527ConfigWrite` | 5 testes: comentários/ordem/linhas intocadas, `mode: off` não regravado, chaves removidas/novas, sem ruamel, backup no diretório do Hermes. Contra a 5.2.6 (`c4e5769`): `FAILED (failures=3)` — só a queda para YAML simples sem ruamel já passava |
 | Ensaio com o config real (cópia) | config gravado em produção às 23:46 reaplicado sobre a cópia anterior: releitura idêntica, **37** linhas diferentes (a 5.2.6 mudou **401**) |
 
-LIVE/rodada de produção da V5.2.7: **pendente** (a primeira é o próximo cron após a instalação).
+Rodada de produção da V5.2.7: cron de 02/12 02:00, status ok, gravação "preservando formatação e
+comentários", backup em `backups/config/`.
 
 ## 1. Correções V5.2.6 (branch `fix/v5.2.6`, commit `fa369f7`)
 
@@ -169,7 +183,8 @@ reformatação, e o log apontou o backup num caminho que o Hermes já tinha movi
 ## 8. Pendências
 
 - V5.2.6: publicada (main `c4e5769`) e instalada em 01/12 23:34; sem pendências.
-- V5.2.7: rodada real pendente — a primeira é o cron seguinte à instalação.
+- V5.2.7: publicada (main `f724e67`), instalada e rodada em produção (02/12 02:00).
+- V5.2.8: rodada real pendente — a primeira é o cron seguinte à instalação.
 
 ## 9. Referências
 

@@ -242,16 +242,14 @@ FALLBACK_COUNT = int(os.environ.get("HERMES_FALLBACK_COUNT", "3"))
 MIN_IMPROVEMENT = float(os.environ.get("HERMES_MIN_IMPROVEMENT", "8"))
 
 # --- Confiabilidade (persistente entre execuções) ---
-# Um modelo pode ter ótimo score por habilidade/contexto mas viver dando timeout.
-# O tracker reliability.json acumula EMA de latência + falhas consecutivas e:
-#   (a) PULA modelos com >= REL_DEAD_FAILS falhas seguidas (quarentena)
-#   (b) PENALIZA o score por latência alta e por falhas recentes
-# Zera a contagem de falhas quando o modelo volta a responder 200/429.
-REL_DEAD_FAILS = int(os.environ.get("HERMES_REL_DEAD_FAILS", "3"))
+# reliability.json guarda EMA de latência (só de respostas OK) e falhas consecutivas.
+# V5.2.8: falha NÃO atravessa rodadas — o servidor pode só estar sobrecarregado naquele
+# horário. Sem quarentena entre execuções e sem desconto por falhas antigas: toda rodada
+# volta a sondar o que o provedor oferece. Dentro da rodada, quem falha é descartado (e a
+# fonte pode ser desligada pelo disjuntor). A latência medida continua pesando no score.
 REL_LAT_SOFT_MS = float(os.environ.get("HERMES_REL_LAT_SOFT_MS", "8000"))   # acima disto começa a penalizar
 REL_LAT_HARD_MS = float(os.environ.get("HERMES_REL_LAT_HARD_MS", "45000"))  # latência "ruim" de referência
 REL_LAT_MAX_PENALTY = float(os.environ.get("HERMES_REL_LAT_MAX_PENALTY", "25"))  # pts de score máx. descontados
-REL_FAIL_PENALTY = float(os.environ.get("HERMES_REL_FAIL_PENALTY", "12"))   # pts por falha recente (×fails, teto 2)
 REL_EMA_ALPHA = 0.5   # peso da amostra nova na média móvel de latência
 
 # Distribuição desejada de infraestrutura.
@@ -953,10 +951,30 @@ def score_role(model: Dict[str, Any], role: str) -> float:
 # FILTROS
 # =============================================================================
 
-def blocked(model: Dict[str, Any]) -> bool:
-    text = model.get("_blob") or ""
+def declared_modalities(model: Dict[str, Any]) -> Optional[Tuple[Set[str], Set[str]]]:
+    """(entradas, saídas) quando o catálogo do provedor as declara (OpenRouter/Nous:
+    ``architecture.input_modalities``/``output_modalities``); senão None."""
+    arch = model.get("architecture")
+    if not isinstance(arch, dict):
+        return None
+    ins, outs = arch.get("input_modalities"), arch.get("output_modalities")
+    if not isinstance(ins, list) or not isinstance(outs, list) or not ins or not outs:
+        return None
+    return {str(x).lower() for x in ins}, {str(x).lower() for x in outs}
 
-    return has_any(text, BLOCK_TERMS)
+
+def blocked(model: Dict[str, Any]) -> bool:
+    """Fora do pool: modelos que não são LLM de texto (embedding, rerank, guard, ASR, TTS,
+    geração de imagem/vídeo). V5.2.8: com modalidades declaradas, decide por elas (texto na
+    entrada e só texto na saída) e procura os termos só no ID/nome — um LLM que aceita vídeo
+    como entrada não é "modelo de vídeo", e a descrição dele cita vídeo."""
+    mods = declared_modalities(model)
+    if mods is None:
+        return has_any(model.get("_blob") or "", BLOCK_TERMS)
+    ins, outs = mods
+    if "text" not in ins or outs != {"text"}:
+        return True
+    return has_any(f"{model.get('_model_id') or ''} {model_name(model)}".lower(), BLOCK_TERMS)
 
 
 def is_text_model(model: Dict[str, Any]) -> bool:
@@ -1942,15 +1960,9 @@ def record_reliability(rel: Dict[str, Any], model: Dict[str, Any],
         e["fails"] = int(e.get("fails", 0)) + 1
 
 
-def is_quarantined(rel: Dict[str, Any], model: Dict[str, Any]) -> bool:
-    """True se o modelo acumulou falhas consecutivas demais (não vale re-sondar)."""
-    e = rel.get(_rel_key(model))
-    return bool(e) and int(e.get("fails", 0)) >= REL_DEAD_FAILS
-
-
 def reliability_penalty(rel: Dict[str, Any], model: Dict[str, Any]) -> float:
-    """Pontos a DESCONTAR do score por baixa confiabilidade: latência alta
-    (EMA entre SOFT e HARD → 0..MAX) + falhas recentes (×fails, teto 2)."""
+    """Pontos a DESCONTAR do score por latência alta (EMA entre SOFT e HARD → 0..MAX).
+    Falhas de rodadas anteriores não descontam (V5.2.8)."""
     e = rel.get(_rel_key(model))
     if not e:
         return 0.0
@@ -1961,10 +1973,6 @@ def reliability_penalty(rel: Dict[str, Any], model: Dict[str, Any]) -> float:
     if ema is not None and ema > REL_LAT_SOFT_MS:
         frac = (float(ema) - REL_LAT_SOFT_MS) / max(1.0, REL_LAT_HARD_MS - REL_LAT_SOFT_MS)
         penalty += max(0.0, min(1.0, frac)) * REL_LAT_MAX_PENALTY
-
-    fails = int(e.get("fails", 0))
-    if fails > 0:
-        penalty += REL_FAIL_PENALTY * min(fails, 2)
 
     return penalty
 
@@ -3477,28 +3485,14 @@ def _run_round(args: argparse.Namespace) -> int:
             "Nenhuma LLM gratuita foi encontrada nas quatro fontes."
         )
 
-    # Remove do pool os modelos em QUARENTENA (falharam REL_DEAD_FAILS vezes
-    # seguidas). Não adianta manter na lista quem vive dando timeout.
     not_free = _load_not_free()
     if not_free:
         nf = [m for m in models if m["_model_id"] in not_free]
         models = [m for m in models if m["_model_id"] not in not_free]
         logging.info("Não-free (plano do provedor): %d excluídos: %s", len(nf),
                      ", ".join(sorted({m["_model_id"] for m in nf}))[:400])
-    before = len(models)
-    quarantined = [m for m in models if is_quarantined(_REL, m)]
-    models = [m for m in models if not is_quarantined(_REL, m)]
-    if quarantined:
-        logging.info(
-            "Quarentena: %d/%d modelos pulados por falhas consecutivas: %s",
-            len(quarantined), before,
-            ", ".join(sorted({m["_model_id"] for m in quarantined}))[:400],
-        )
-
-    if not models:
-        raise SelectionAborted(
-            "Todos os modelos elegíveis estão em quarentena por falhas repetidas."
-        )
+        if not models:
+            raise SelectionAborted("Todos os modelos elegíveis estão fora do plano free do provedor.")
 
     # P1: grava catálogo auditável ANTES de qualquer seleção/alteração.
     # Anota benchmarks da Artificial Analysis (só nos modelos FREE já filtrados).
@@ -4933,7 +4927,7 @@ else:
     # score_role, choose_main, choose_moa, choose_moa_references, choose_fallbacks e
     # fallback_score: implementações da infraestrutura, que chamam as globais acima.
 
-SELECTOR_VERSION = "5.2.7"
+SELECTOR_VERSION = "5.2.8"
 
 
 def main() -> int:

@@ -1,7 +1,7 @@
 ---
 name: free-llm-v5
 description: "Use when installing, running or auditing the free-LLM selector V5 (single file)."
-version: 2.4.0
+version: 2.5.0
 author: falagama-cpu
 license: MIT
 platforms: [linux, macos, windows]
@@ -93,11 +93,12 @@ do MAIN/MOA. Rollback para a seleção V5.1 original: `HERMES_V5_SELECTION=5.1`.
   A trava conta a cobertura somada, mas exige a AA atual. Licença CC BY-NC 4.0
   ("Data from BenchLM.ai"); uso comercial exige licença da BenchLM.
 - `tests/test_v5_unified.py` + `tests/fixtures/pool_20261126.json` + `tests/fixtures/live_20261201.json`
-  — testes offline, sem rede (V5.2.7: 84, todos passam; a única expected failure é o defeito A1
+  — testes offline, sem rede (V5.2.8: 88, todos passam; a única expected failure é o defeito A1
   da seleção V5.1, mantida só como rollback). `T8V524Corrections` cobre B1-B4 na API real;
   `T11SourceBreaker` cobre o disjuntor (pane do Google, Gemini pagos, tudo fora do ar = exit 3);
   `T12V526Interactions` (16) cobre B2-B10 e suas interações sobre o dia real de 01/12/2026;
-  `T13V527ConfigWrite` (5) cobre a gravação que preserva o documento e o backup.
+  `T13V527ConfigWrite` (5) cobre a gravação que preserva o documento e o backup;
+  `T14V528CatalogFreshness` (4) cobre o fim da quarentena entre rodadas e o filtro por modalidade.
   Teste offline não é validação LIVE: a LIVE da V5.2.6 (dry-run, 01/12 23:21) e a rodada de
   produção da V5.2.6 (01/12 23:46) estão em `references/V5_TEST_AUDIT_20261127.md` §4.
 - `tests/test_round_invariants.py` — 200 rodadas completas com resultados de probe sorteados
@@ -255,6 +256,26 @@ citava testes e um flag `_preserved` que não existiam em nenhum commit. Estado 
 - **B4 — defeito real:** família reprovada voltava como ref do MoA. Corrigido na V5.2.6.
 - `SELECTOR_VERSION` ficou `"5.2.3"` nos commits "V5.2.4"; identifique cópias pelo sha256.
 
+## Correções V5.2.8 (seletor `5d5835344e395a0e…`, banner `5.2.8`)
+
+O catálogo de cada rodada reflete o que o provedor oferece naquele momento.
+
+- **Sem quarentena entre rodadas.** Falha numa rodada não tira o modelo da próxima (o servidor
+  pode só estar sobrecarregado naquele horário) nem desconta pontos dele; a latência medida em
+  respostas OK continua pesando. Dentro da rodada nada muda: quem falha no probe é descartado e o
+  disjuntor desliga a fonte com falhas reais. Removidos `REL_DEAD_FAILS`/`HERMES_REL_DEAD_FAILS`
+  e `REL_FAIL_PENALTY`/`HERMES_REL_FAIL_PENALTY`; `reliability.json` segue registrando falhas.
+- **Filtro de "não é LLM de texto" usa as modalidades declaradas.** Quando o catálogo traz
+  `architecture.input_modalities`/`output_modalities` (OpenRouter, Nous), entra quem tem texto
+  na entrada e só texto na saída, e os termos de bloqueio (embed, guard, rerank…) valem só no
+  ID/nome. Antes, o termo `video` na descrição derrubava LLMs que aceitam vídeo como entrada.
+  Sem modalidades declaradas (NVIDIA, Cloudflare, Google) o filtro é o de antes.
+- Efeito nos catálogos de 02/12: Nous 1 → 2 (`stepfun/step-3.7-flash:free` entra); OpenRouter
+  9 → 11 (entram `gemma-4-26b-a4b-it`, `gemma-4-31b-it`, `nemotron-3.5-super-vl`,
+  `nemotron-3-nano-omni-30b-a3b-reasoning`; saem `lyria-3-clip-preview` e `lyria-3-pro-preview`,
+  geradores de música que passavam pelo filtro antigo).
+- LIVE/rodada real da V5.2.8: **pendente** — a primeira é o próximo cron após a instalação.
+
 ## Correções V5.2.7 (seletor `0000f91ba3cf786c…`, banner `5.2.7`)
 
 Só a camada de gravação mudou; a seleção é a da V5.2.6.
@@ -269,7 +290,8 @@ Só a camada de gravação mudou; a seleção é a da V5.2.6.
 - **Backup em `<HERMES_HOME>/backups/config/config.yaml.bak.<ts>` (0600).** O Hermes já movia os
   `config.yaml.bak.*` deixados ao lado do config para lá, e o log apontava um caminho inexistente.
 - Cron: o script roda no interpretador do venv de dependências do Hermes, que tem o ruamel.
-- LIVE/rodada de produção da V5.2.7: **pendente** — a primeira é o próximo cron após a instalação.
+- Rodada de produção da V5.2.7: cron de 02/12 02:00 (gravou preservando formatação; backup em
+  `backups/config/`). Publicada no main (`f724e67`).
 
 ## Correções V5.2.6 (seletor `33fc5cd345f5ad4d…`, banner `5.2.6`)
 

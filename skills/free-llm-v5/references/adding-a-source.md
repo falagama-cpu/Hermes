@@ -18,7 +18,7 @@
 5. `_resolve_key()` — ignore valores curtos (placeholder).
 6. Probe/warm-up: se o endpoint OpenAI-compat difere da `base_url` gravada (Gemini: `.../v1beta/openai`), troque só a URL do probe.
 7. Regra de "free" pelo erro do probe → `mark_not_free()` (Cloudflare 403 `5035`; Gemini 429 `limit: 0`).
-8. Fonte com cota diária minúscula: 429 = não selecionar agora, mas **não** registrar falha em `reliability.json` (quarentena é permanente até um sucesso, e a cota volta sozinha); cachear o probe por execução e reaproveitá-lo em probes repetidos e no warm-up (1 req/modelo/execução).
+8. Fonte com cota diária minúscula: 429 = não selecionar agora, mas **não** registrar falha em `reliability.json` (a falha descarta o modelo só na rodada e entra no histórico; a cota volta sozinha); cachear o probe por execução e reaproveitá-lo em probes repetidos e no warm-up (1 req/modelo/execução).
 9. Timeout de probe maior para modelos com thinking (30s).
 10. Fonte sem chave → `return []` com aviso, mesmo que o `/models` seja público (Nous): listar sem credencial gera seleções que falham no probe com "sem credencial" e desperdiçam o ciclo em máquinas novas.
 
