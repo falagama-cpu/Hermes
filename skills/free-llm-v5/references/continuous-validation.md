@@ -16,12 +16,16 @@ env -u HERMES_HOME PYTHONDONTWRITEBYTECODE=1 ~/.hermes/hermes-agent/venv/bin/pyt
 Saídas no `--state-dir`: `runs/<id>/<check>.log` + `progress.json`, `manifest.json` (última execução
 concluída), `state.json` (histórico + falhas), `FINAL_REPORT.md` (único, regenerado). Exit 1 com FAIL/BLOCKED.
 Estado final: `PASS`, `FAIL`, `BLOCKED` (check offline bloqueado), `OFFLINE_VALIDATED_LIVE_PENDING`
-(tudo offline ok, falta LIVE) ou `VALIDATED_PENDING_AUTHORIZATION` (só instalação/push aguardam).
+(tudo offline ok, falta LIVE), `VALIDATED_PENDING_AUTHORIZATION` (só instalação/push aguardam) ou
+`VALIDATED_DEPLOYED` (LIVE, instalação e push feitos fora do runner e conferidos; nunca vira PASS).
 O runner nunca executa LIVE/instalação/push. `--live-evidence <RUN_DIR>` confere (só leitura) uma LIVE
 feita fora dele com autorização (`hashes_inicio.txt` com o sha do seletor atual + `results/summary.json`:
 rc 0, `propostos_sem_aprovacao` vazio, 0 rotas 2x, teto, 0 segredos, HOME removido, produção igual);
 aprovada, a etapa LIVE vira SKIPPED com justificativa — nunca PASS — e docs.coherence passa a exigir
-que o relatório cite o diretório da LIVE em vez de "pendente".
+que o relatório cite o diretório da LIVE em vez de "pendente". Evidência de outro seletor = BLOCKED
+(falta LIVE desta versão). `install.evidence` (todas as cópias instaladas do seletor = sha atual,
+leitura) e `publish.evidence` (HEAD em `origin/<branch>` ou `origin/main`, refs locais: rode
+`git fetch` antes) fazem o mesmo para instalação e push.
 
 ## Verificações
 

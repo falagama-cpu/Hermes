@@ -75,6 +75,7 @@ import argparse
 import contextlib
 import copy
 import datetime as dt
+import io
 import json
 import logging
 import os
@@ -2837,53 +2838,123 @@ def _atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> 
             os.chmod(real, mode)
 
 
+# Strings que o PyYAML (YAML 1.1, quem lê o config no Hermes e aqui) entende como bool/None.
+_YAML11_AMBIGUOUS = frozenset({"y", "n", "yes", "no", "true", "false", "on", "off", "null", "~"})
+
+
+def _plain_yaml(data: Dict[str, Any]) -> str:
+    return yaml.safe_dump(data, allow_unicode=True, sort_keys=False, default_flow_style=False)
+
+
+def _roundtrip_yaml(old_text: str, old: Dict[str, Any], new: Dict[str, Any]) -> Optional[str]:
+    """Reaplica sobre o documento atual (ruamel round-trip) só o que mudou de ``old`` para
+    ``new`` — comentários, ordem, aspas e linhas intocadas sobrevivem, como o gravador de
+    config do próprio Hermes (``atomic_roundtrip_yaml_save``). ``old``/``new`` são as leituras
+    PyYAML, então ``mode: off`` (False nas duas) não é regravado como ``false``.
+    None se o ruamel não estiver disponível ou o resultado não reler exatamente ``new``."""
+    try:
+        from ruamel.yaml import YAML
+        from ruamel.yaml.comments import CommentedMap, CommentedSeq
+        from ruamel.yaml.scalarstring import DoubleQuotedScalarString
+    except ImportError:
+        return None
+
+    def node(value: Any) -> Any:
+        if isinstance(value, dict):
+            m = CommentedMap()
+            for k, v in value.items():
+                m[k] = node(v)
+            return m
+        if isinstance(value, (list, tuple)):
+            return CommentedSeq(node(v) for v in value)
+        if isinstance(value, str) and value.lower() in _YAML11_AMBIGUOUS:
+            return DoubleQuotedScalarString(value)
+        return value
+
+    def same(a: Any, b: Any) -> bool:
+        return a == b and isinstance(a, bool) is isinstance(b, bool)
+
+    def patch_item(dst: Any, key: Any, before: Any, after: Any) -> None:
+        cur = dst[key]
+        if isinstance(after, dict) and isinstance(before, dict) and isinstance(cur, CommentedMap):
+            patch_map(cur, before, after)
+        elif isinstance(after, list) and isinstance(before, list) and isinstance(cur, CommentedSeq):
+            for i, v in enumerate(after):
+                if i < len(cur) and i < len(before):
+                    patch_item(cur, i, before[i], v)
+                elif i < len(cur):
+                    cur[i] = node(v)
+                else:
+                    cur.append(node(v))
+            del cur[len(after):]
+        elif not same(before, after):
+            dst[key] = node(after)
+
+    def patch_map(dst: Any, before: Dict[str, Any], after: Dict[str, Any]) -> None:
+        for key, value in after.items():
+            if key in dst and key in before:
+                patch_item(dst, key, before[key], value)
+            else:
+                dst[key] = node(value)
+        for key in [k for k in before if k not in after]:
+            if key in dst:
+                del dst[key]
+
+    rt = YAML(typ="rt")
+    rt.width = 2**31 - 1          # sem dobrar linhas (dobra pode alterar valores entre aspas)
+    rt.preserve_quotes = True
+    rt.allow_unicode = True
+    rt.default_flow_style = False
+    rt.indent(mapping=2, sequence=4, offset=2)
+    try:
+        doc = rt.load(old_text)
+        if not isinstance(doc, CommentedMap):
+            return None
+        patch_map(doc, old, new)
+        buf = io.StringIO()
+        rt.dump(doc, buf)
+    except Exception as exc:  # documento que o ruamel não consegue reemitir: cai no dump simples
+        logging.warning("Gravação preservando formatação indisponível (%s); usando YAML simples.", exc)
+        return None
+    text = buf.getvalue()
+    return text if yaml.safe_load(text) == new else None
+
+
 def atomic_write_yaml(
     path: Path,
     data: Dict[str, Any],
-) -> None:
-
+) -> str:
+    """Grava ``data`` em ``path`` (temp + fsync + rename, mantém permissões e symlink).
+    V5.2.7: preserva comentários/ordem/aspas do arquivo atual; sem ruamel, YAML simples.
+    Devolve o modo usado, para o log."""
     if READ_ONLY:  # R9: nunca deve ser alcançado em dry-run
         raise SelectionAborted("atomic_write_yaml chamado em modo read-only")
 
-    content = yaml.safe_dump(
-        data,
-        allow_unicode=True,
-        sort_keys=False,
-        default_flow_style=False,
-    )
-
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".config.yaml.",
-        dir=str(path.parent),
-        text=True,
-    )
-
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-
-        os.replace(tmp_name, path)
-
-    finally:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
+    content: Optional[str] = None
+    if path.is_file():
+        old_text = path.read_text(encoding="utf-8")
+        old = yaml.safe_load(old_text)
+        if isinstance(old, dict):
+            content = _roundtrip_yaml(old_text, old, data)
+    how = "preservando formatação e comentários"
+    if content is None:
+        content, how = _plain_yaml(data), "YAML simples (formatação e comentários não preservados)"
+    _atomic_write_text(path, content)
+    return how
 
 
 def backup_config() -> Path:
+    """Cópia do config antes da gravação em ``<HERMES_HOME>/backups/config/`` — o diretório
+    para onde o Hermes move os ``config.yaml.bak.*`` deixados ao lado do config (V5.2.7: o
+    log passa a apontar o caminho onde o arquivo realmente fica). Permissão 0600."""
     if READ_ONLY:  # R9: nunca deve ser alcançado em dry-run
         raise SelectionAborted("backup_config chamado em modo read-only")
-    timestamp = dt.datetime.now().strftime(
-        "%Y%m%d-%H%M%S"
-    )
-
-    backup = CONFIG_FILE.with_name(
-        f"{CONFIG_FILE.name}.bak.{timestamp}"
-    )
-
+    timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    root = CONFIG_FILE.parent / "backups" / "config"
+    root.mkdir(parents=True, exist_ok=True)
+    backup = root / f"{CONFIG_FILE.name}.bak.{timestamp}"
     shutil.copy2(CONFIG_FILE, backup)
-
+    os.chmod(backup, 0o600)
     return backup
 
 
@@ -3835,7 +3906,7 @@ def _run_round(args: argparse.Namespace) -> int:
     backup = backup_config()
 
     try:
-        atomic_write_yaml(
+        written_as = atomic_write_yaml(
             CONFIG_FILE,
             new_config,
         )
@@ -3849,9 +3920,7 @@ def _run_round(args: argparse.Namespace) -> int:
         )
         raise
 
-    logging.info(
-        "config.yaml atualizado."
-    )
+    logging.info("config.yaml atualizado (%s).", written_as)
     logging.info(
         "Backup criado: %s",
         backup,
@@ -4864,7 +4933,7 @@ else:
     # score_role, choose_main, choose_moa, choose_moa_references, choose_fallbacks e
     # fallback_score: implementações da infraestrutura, que chamam as globais acima.
 
-SELECTOR_VERSION = "5.2.6"
+SELECTOR_VERSION = "5.2.7"
 
 
 def main() -> int:

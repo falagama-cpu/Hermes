@@ -18,7 +18,8 @@ Uso:
                        [--only ID ...] [--force] [--import-findings JSON] [--list]
 Saída: DIR/runs/<id>/ (logs + progress.json), DIR/manifest.json (última execução concluída),
 DIR/state.json (histórico + falhas), DIR/FINAL_REPORT.md (consolidado, regenerado).
-Estado final: PASS; VALIDATED_PENDING_AUTHORIZATION (só instalação/publicação aguardam);
+Estado final: PASS; VALIDATED_DEPLOYED (LIVE/instalação/publicação feitas fora do runner e
+conferidas por evidência); VALIDATED_PENDING_AUTHORIZATION (só instalação/publicação aguardam);
 OFFLINE_VALIDATED_LIVE_PENDING (falta LIVE); BLOCKED; FAIL. Exit 1 em FAIL/BLOCKED.
 --live-evidence DIR: confere (só leitura) a evidência de uma rodada LIVE feita com autorização
 fora do runner; com ela aprovada a etapa LIVE fica SKIPPED com justificativa, nunca PASS.
@@ -45,6 +46,8 @@ from typing import Callable, Dict, List, Optional
 
 PASS, FAIL, FIXED, BLOCKED, SKIPPED = "PASS", "FAIL", "FIXED", "BLOCKED", "SKIPPED"
 RUNNABLE = {"static", "offline"}
+# Etapas que o runner nunca executa; com a evidência aprovada ficam SKIPPED (justificado), nunca PASS.
+EVIDENCE_FOR = {"live": "live.evidence", "operational": "install.evidence", "publish": "publish.evidence"}
 MAX_ATTEMPTS = 5
 SKILL_REL = "skills/free-llm-v5"
 SELECTOR_REL = f"{SKILL_REL}/scripts/hermes-free-model-selector-v5.py"
@@ -351,10 +354,12 @@ class Runner:
     def _run_one(self, check: Check, fp: str, force: bool) -> dict:
         base = {"id": check.id, "title": check.title, "category": check.category, "fingerprint": fp,
                 "started": now()}
-        ev = self.results.get("live.evidence", {})
-        if check.category == "live" and ev.get("state") in (PASS, FIXED):
-            res = Result(SKIPPED, "não executada pelo runner: rodada feita com autorização explícita fora dele; "
-                                  f"evidência verificada por live.evidence ({ev.get('data', {}).get('dir')})")
+        ev_id = EVIDENCE_FOR.get(check.category)
+        ev = self.results.get(ev_id, {}) if ev_id else {}
+        if ev.get("state") in (PASS, FIXED):
+            res = Result(SKIPPED, "não executada pelo runner: feita com autorização explícita fora dele; "
+                                  f"evidência verificada por {ev_id}: {ev.get('summary')}")
+            base["skipped_by_evidence"] = ev_id
         elif check.category not in RUNNABLE:
             res = Result(BLOCKED, check.blocked_reason or f"categoria {check.category} exige autorização explícita")
         else:
@@ -392,8 +397,9 @@ class Runner:
         states = {r["state"] for r in self.results.values()}
         if FAIL in states:
             return FAIL
-        blocked_runnable = [r for r in self.results.values()
-                            if r["state"] == BLOCKED and r["category"] in RUNNABLE]
+        blocked_runnable = [r for cid, r in self.results.items()
+                            if r["state"] == BLOCKED and r["category"] in RUNNABLE
+                            and cid not in EVIDENCE_FOR.values()]   # evidência ausente ≠ check bloqueado
         if blocked_runnable:
             return BLOCKED
         blocked = {r["category"] for r in self.results.values() if r["state"] == BLOCKED}
@@ -401,6 +407,9 @@ class Runner:
             return "OFFLINE_VALIDATED_LIVE_PENDING"
         if blocked:
             return "VALIDATED_PENDING_AUTHORIZATION"   # só instalação/publicação aguardam autorização
+        if any(r.get("skipped_by_evidence") for r in self.results.values()):
+            # LIVE/instalação/publicação feitas fora do runner e conferidas — nunca vira PASS.
+            return "VALIDATED_DEPLOYED"
         return PASS
 
     def _commit(self, prog: dict) -> None:
@@ -721,18 +730,20 @@ def check_docs(r: Runner) -> Result:
     t12 = len(uni.get("t12_tests", []))
     if t12 and f"`T12V526Interactions` tem **{t12}**" not in audit:
         problems.append(f"relatório não registra {t12} testes T12")
+    ver = CHECK_PARAMS["expected_selector_version"]
+    live_ok = r.results.get("live.evidence", {}).get("state") in (PASS, FIXED)
     for name, text in (("SKILL.md", skill), ("V5_TEST_AUDIT_20261127.md", audit)):
         for line in text.splitlines():
-            if re.search(r"5\.2\.6", line) and re.search(r"LIVE", line) and \
+            if not live_ok and ver in line and re.search(r"LIVE", line) and \
                re.search(r"\b(aprovad|validad|conclu)", line, re.I) and not re.search(r"pendente|não|nenhuma", line, re.I):
-                problems.append(f"{name}: possível afirmação de LIVE da 5.2.6 sem evidência: {line.strip()[:100]}")
+                problems.append(f"{name}: possível afirmação de LIVE da {ver} sem evidência: {line.strip()[:100]}")
     live = r.results.get("live.evidence", {})
     if live.get("state") in (PASS, FIXED):
         name = Path(live["data"]["dir"]).name
         if name not in audit:
             problems.append(f"relatório não cita a evidência LIVE verificada ({name})")
     elif "pendente" not in skill.lower() or "pendente" not in audit.lower():
-        problems.append("documentação não marca a LIVE da 5.2.6 como pendente")
+        problems.append(f"documentação não marca a LIVE da {ver} como pendente")
     if problems:
         return Result(FAIL, "; ".join(problems)[:600], {"problems": problems},
                       [{"tool": "docs", "file": "docs", "cause": pr[:120]} for pr in problems])
@@ -761,6 +772,9 @@ def check_live_evidence(r: Runner) -> Result:
     s = json.loads(summ_p.read_text(encoding="utf-8"))
     sel_sha = sha_file(r.repo / SELECTOR_REL) or ""
     hashes = hashes_p.read_text(encoding="utf-8")
+    if sel_sha not in hashes:
+        return Result(BLOCKED, f"evidência LIVE em {d.name} é de outro seletor (atual {sel_sha[:16]}…): "
+                               "falta LIVE desta versão", {"dir": str(d)})
     checks = {
         "seletor_sondado_e_o_atual": sel_sha in hashes,
         "rc_0": s.get("rc") == 0,
@@ -781,6 +795,44 @@ def check_live_evidence(r: Runner) -> Result:
                       [{"tool": "live", "test": k, "file": str(summ_p), "cause": k} for k in bad])
     return Result(PASS, f"LIVE ({s.get('modo')}): rc 0, {s.get('probes')} probes, "
                         f"{len(s.get('propostos') or {})} papéis propostos, todos aprovados", data)
+
+
+def check_install_evidence(r: Runner) -> Result:
+    """Instalação feita fora do runner: toda cópia do seletor em produção (leitura) é a atual."""
+    sel_sha = sha_file(r.repo / SELECTOR_REL)
+    copies = {k: v["sha256"] for k, v in prod_snapshot().items()
+              if k.endswith("hermes-free-model-selector-v5.py")}
+    data = {"selector_sha256": sel_sha, "copies": copies}
+    if not copies:
+        return Result(BLOCKED, "nenhuma cópia instalada do seletor encontrada", data)
+    other = sorted(k for k, v in copies.items() if v != sel_sha)
+    if other:
+        return Result(BLOCKED, f"{len(other)}/{len(copies)} cópia(s) instalada(s) com outro seletor: "
+                               f"{', '.join(other)}", data)
+    return Result(PASS, f"{len(copies)} cópias instaladas = seletor atual ({sel_sha[:16]}…)", data)
+
+
+def check_publish_evidence(r: Runner) -> Result:
+    """Publicação feita fora do runner: refs locais de origin (sem rede; atualize com git fetch)."""
+    head = git(r.repo, "rev-parse", "HEAD")
+    branch = git(r.repo, "rev-parse", "--abbrev-ref", "HEAD")
+    def ref(name: str) -> str:
+        p = subprocess.run(["git", "rev-parse", "--verify", "-q", name], cwd=r.repo, capture_output=True, text=True)
+        return p.stdout.strip()
+    remote_branch, remote_main = ref(f"refs/remotes/origin/{branch}"), ref("refs/remotes/origin/main")
+    in_main = bool(remote_main) and subprocess.run(
+        ["git", "merge-base", "--is-ancestor", head, remote_main], cwd=r.repo).returncode == 0
+    dirty = [l for l in subprocess.run(["git", "status", "--porcelain"], cwd=r.repo, capture_output=True,
+                                       text=True).stdout.splitlines() if l.strip()]
+    data = {"head": head, "branch": branch, "origin_branch": remote_branch, "origin_main": remote_main,
+            "head_in_origin_main": in_main, "worktree": dirty}
+    if dirty:
+        return Result(BLOCKED, f"{len(dirty)} arquivo(s) com mudança local não publicada", data)
+    if remote_branch == head or in_main:
+        where = "origin/main" if in_main else f"origin/{branch}"
+        return Result(PASS, f"HEAD {head[:12]} publicado em {where}", data)
+    return Result(BLOCKED, f"HEAD {head[:12]} não está em origin/{branch} nem em origin/main "
+                           "(refs locais; rode git fetch)", data)
 
 
 def prod_snapshot() -> dict:
@@ -819,12 +871,12 @@ def check_prod(r: Runner) -> Result:
 
 
 CHECK_PARAMS = {
-    "expected_selector_version": "5.2.6",
-    "expected_unified_tests": 79,
+    "expected_selector_version": "5.2.7",
+    "expected_unified_tests": 84,
     "a1_test": "test_order_independent_v51",   # defeito A1 da seleção V5.1 (rollback)
     "v525_commit": "640d7fc",
     "v525_selector_sha256": "9ccec568d75c5fd8fc47a6362d074a66dee5bd6a9e784f4df9d09547a5092d2d",
-    "v525_fail_err": [10, 10],
+    "v525_fail_err": [13, 10],   # 10F/10E das regressões 5.2.6 + 3F de T13 (gravação/backup, 5.2.7)
 }
 
 
@@ -858,11 +910,15 @@ def build_checks() -> List[Check]:
               params={"live_dir": "dinâmico"}, volatile=True),
         Check("docs.diff_check", "static", "git diff --check", check_diff, ["**/*"], volatile=True),
         Check("prod.untouched", "static", "Produção intocada (leitura)", check_prod, volatile=True),
-        Check("live.round_v526", "live", "Rodada LIVE controlada da V5.2.6",
+        Check("live.round", "live", "Rodada LIVE controlada da versão atual",
               blocked_reason="consome cota real dos provedores: exige autorização explícita"),
+        Check("install.evidence", "static", "Evidência de instalação (cópias de produção, leitura)",
+              check_install_evidence, [SELECTOR_REL], volatile=True),
+        Check("publish.evidence", "static", "Evidência de publicação (refs locais de origin)",
+              check_publish_evidence, volatile=True),
         Check("operational.install", "operational", "Instalação em produção / cron",
               blocked_reason="altera produção: exige autorização explícita"),
-        Check("publish.push_branch", "publish", "Commit + push da branch fix/v5.2.6",
+        Check("publish.push_branch", "publish", "Commit + push da branch",
               blocked_reason="publicação: exige autorização explícita"),
     ]
 
@@ -913,8 +969,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--state-dir", type=Path, required=True)
     ap.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[3])
-    ap.add_argument("--base", default="fa369f7")
-    ap.add_argument("--branch", default="fix/v5.2.6")
+    ap.add_argument("--base", default="c4e5769")     # V5.2.6 no main
+    ap.add_argument("--branch", default="fix/v5.2.7")
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--force", action="store_true", help="não reutiliza nem retoma")
     ap.add_argument("--import-findings", type=Path)

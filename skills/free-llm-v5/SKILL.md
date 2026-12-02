@@ -1,7 +1,7 @@
 ---
 name: free-llm-v5
 description: "Use when installing, running or auditing the free-LLM selector V5 (single file)."
-version: 2.3.0
+version: 2.4.0
 author: falagama-cpu
 license: MIT
 platforms: [linux, macos, windows]
@@ -93,12 +93,13 @@ do MAIN/MOA. Rollback para a seleção V5.1 original: `HERMES_V5_SELECTION=5.1`.
   A trava conta a cobertura somada, mas exige a AA atual. Licença CC BY-NC 4.0
   ("Data from BenchLM.ai"); uso comercial exige licença da BenchLM.
 - `tests/test_v5_unified.py` + `tests/fixtures/pool_20261126.json` + `tests/fixtures/live_20261201.json`
-  — testes offline, sem rede (V5.2.6: 79, todos passam; a única expected failure é o defeito A1
+  — testes offline, sem rede (V5.2.7: 84, todos passam; a única expected failure é o defeito A1
   da seleção V5.1, mantida só como rollback). `T8V524Corrections` cobre B1-B4 na API real;
   `T11SourceBreaker` cobre o disjuntor (pane do Google, Gemini pagos, tudo fora do ar = exit 3);
-  `T12V526Interactions` (16) cobre B2-B10 e suas interações sobre o dia real de 01/12/2026.
-  Teste offline não é validação LIVE: a LIVE da V5.2.6 (dry-run, 01/12 23:21) está registrada
-  em `references/V5_TEST_AUDIT_20261127.md` §4; gravação real e restart não foram exercitados.
+  `T12V526Interactions` (16) cobre B2-B10 e suas interações sobre o dia real de 01/12/2026;
+  `T13V527ConfigWrite` (5) cobre a gravação que preserva o documento e o backup.
+  Teste offline não é validação LIVE: a LIVE da V5.2.6 (dry-run, 01/12 23:21) e a rodada de
+  produção da V5.2.6 (01/12 23:46) estão em `references/V5_TEST_AUDIT_20261127.md` §4.
 - `tests/test_round_invariants.py` — 200 rodadas completas com resultados de probe sorteados
   (sementes fixas; `SEED=n` reproduz uma): nada gravado sem aprovação, nenhuma rota sondada 2x,
   teto de probes, abort sem tocar o estado, família reprovada nunca gravada, uma família por papel.
@@ -254,11 +255,28 @@ citava testes e um flag `_preserved` que não existiam em nenhum commit. Estado 
 - **B4 — defeito real:** família reprovada voltava como ref do MoA. Corrigido na V5.2.6.
 - `SELECTOR_VERSION` ficou `"5.2.3"` nos commits "V5.2.4"; identifique cópias pelo sha256.
 
+## Correções V5.2.7 (seletor `0000f91ba3cf786c…`, banner `5.2.7`)
+
+Só a camada de gravação mudou; a seleção é a da V5.2.6.
+
+- **Gravação do config preserva o documento.** `atomic_write_yaml` reaplica sobre o arquivo atual
+  (ruamel round-trip, mesma técnica do gravador do Hermes) só o que mudou: comentários, ordem,
+  aspas e linhas intocadas ficam. A comparação usa a leitura PyYAML dos dois lados, então
+  `mode: off` não vira `false`; strings ambíguas em YAML 1.1 novas saem entre aspas. Se o ruamel
+  faltar ou o resultado não reler idêntico ao config pretendido, grava YAML simples. O log diz o
+  modo ("preservando formatação e comentários" ou "YAML simples"). Na rodada de produção de 01/12
+  23:46 a V5.2.6 mudou 401 linhas do config; o mesmo config gravado pela V5.2.7 muda 37.
+- **Backup em `<HERMES_HOME>/backups/config/config.yaml.bak.<ts>` (0600).** O Hermes já movia os
+  `config.yaml.bak.*` deixados ao lado do config para lá, e o log apontava um caminho inexistente.
+- Cron: o script roda no interpretador do venv de dependências do Hermes, que tem o ruamel.
+- LIVE/rodada de produção da V5.2.7: **pendente** — a primeira é o próximo cron após a instalação.
+
 ## Correções V5.2.6 (seletor `33fc5cd345f5ad4d…`, banner `5.2.6`)
 
-Validadas offline (79 testes + invariantes) e numa LIVE **dry-run** em 01/12 23:21 (rc 0, 13
-probes, todos os 7 papéis propostos aprovados no probe). Gravação real, restart do gateway e cron
-**não** foram exercitados: instalação e push estão **pendentes** de autorização.
+Validadas offline (79 testes + invariantes), numa LIVE **dry-run** em 01/12 23:21 (rc 0, 13
+probes, os 7 papéis propostos aprovados no probe) e numa rodada de produção em 01/12 23:46 (cron
+do perfil pesquisa: 14 probes, 7 papéis gravados, restart do gateway concluído). Publicada no main
+(`c4e5769`).
 
 - **Registro único de probes da rodada** (`_ROUND_PROBES`, chave `(fonte, model_id)`): dentro de
   `run()` cada rota é sondada no máximo uma vez; a 2ª consulta devolve o resultado registrado

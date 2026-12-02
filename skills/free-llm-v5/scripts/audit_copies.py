@@ -53,7 +53,9 @@ KNOWN = {
     "9ccec568d75c5fd8fc47a6362d074a66dee5bd6a9e784f4df9d09547a5092d2d":
         "V5.2.5 — 1e93fd6 + disjuntor por fonte",
     "33fc5cd345f5ad4d3fd5850304419225cb5d1ea22a02b8291c3f67f13d7f6022":
-        "V5.2.6 candidata — branch fix/v5.2.6 fa369f7 (não publicada; LIVE pendente)",
+        "V5.2.6 — GitHub main 19dd1a0/c4e5769 (LIVE dry-run e rodada de produção em 01/12)",
+    "0000f91ba3cf786cf9dc2acf96d3cc45749cdd8b42f6ef931a442961fbfa1b3a":
+        "V5.2.7 — gravação do config preserva formatação; backup em backups/config/",
 }
 UNKNOWN = "desconhecido — sha256 fora de KNOWN; marcadores abaixo NÃO aprovam a cópia"
 

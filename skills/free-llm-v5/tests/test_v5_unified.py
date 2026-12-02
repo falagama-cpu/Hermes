@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -1190,6 +1191,96 @@ class T12V526Interactions(Base):
             self.assertEqual([m["_model_id"] for m in s._alive(pool, set())], ["b"])
         finally:
             s.end_round()
+
+
+CONFIG_WITH_COMMENTS = """\
+# cabeçalho do usuário: não pode sumir
+model:
+  default: velho/main:free   # MAIN atual
+  provider: openrouter
+approvals:
+  mode: off          # sem aspas: PyYAML lê False
+display:
+  skin: 'mono'
+fallback_providers:
+  - provider: custom
+    model: '@cf/qwen/qwen3.8-27b'
+  - provider: gemini
+    model: gemini-3-flash-preview
+moa:
+  reference_models:
+    - provider: gemini
+      model: gemini-2.5-flash-lite
+  presets:
+    default:
+      reference_models:
+        - provider: gemini
+          model: gemini-2.5-flash-lite
+# rodapé do usuário
+zz_ultima_chave: 1
+"""
+
+
+class T13V527ConfigWrite(Base):
+    """V5.2.7: gravação do config preserva o documento; backup no diretório do Hermes."""
+
+    def setUp(self):
+        import yaml
+        self.yaml = yaml
+        self.cfg = self.sel.CONFIG_FILE
+        self.cfg.write_text(CONFIG_WITH_COMMENTS, encoding="utf-8")
+        os.chmod(self.cfg, 0o600)
+        bdir = self.home / "backups"
+        shutil.rmtree(bdir, ignore_errors=True)
+
+    def _new_config(self):
+        new = copy.deepcopy(self.sel.load_config())
+        new["model"]["default"] = "novo/main:free"
+        new["fallback_providers"] = [{"provider": "nvidia", "model": "nvidia/nemotron"},
+                                     {"provider": "gemini", "model": "gemini-3.5-flash"}]
+        refs = [{"provider": "gemini", "model": "gemini-2.5-flash-lite"},
+                {"provider": "nvidia", "model": "nvidia/bolt"}]
+        new["moa"]["reference_models"] = copy.deepcopy(refs)
+        new["moa"]["presets"]["default"]["reference_models"] = copy.deepcopy(refs)
+        return new
+
+    def test_write_keeps_comments_order_and_untouched_lines(self):
+        new = self._new_config()
+        self.sel.atomic_write_yaml(self.cfg, new)
+        text = self.cfg.read_text(encoding="utf-8")
+        self.assertEqual(self.yaml.safe_load(text), new)
+        for kept in ("# cabeçalho do usuário: não pode sumir", "# rodapé do usuário",
+                     "  provider: openrouter", "  skin: 'mono'", "zz_ultima_chave: 1"):
+            self.assertIn(kept, text)
+        self.assertLess(text.index("approvals:"), text.index("fallback_providers:"))
+        self.assertTrue(text.rstrip().endswith("zz_ultima_chave: 1"))
+        self.assertEqual(stat.S_IMODE(self.cfg.stat().st_mode), 0o600)
+
+    def test_unchanged_yaml11_boolean_is_not_rewritten(self):
+        self.sel.atomic_write_yaml(self.cfg, self._new_config())
+        self.assertIn("  mode: off", self.cfg.read_text(encoding="utf-8"))
+
+    def test_removed_and_added_keys(self):
+        new = self._new_config()
+        del new["display"]
+        new["nova_secao"] = {"chave": "yes"}       # string ambígua em YAML 1.1
+        self.sel.atomic_write_yaml(self.cfg, new)
+        self.assertEqual(self.yaml.safe_load(self.cfg.read_text(encoding="utf-8")), new)
+
+    def test_without_ruamel_falls_back_to_a_correct_plain_dump(self):
+        new = self._new_config()
+        with unittest.mock.patch.dict(sys.modules, {"ruamel": None, "ruamel.yaml": None}):
+            self.sel.atomic_write_yaml(self.cfg, new)
+        self.assertEqual(self.yaml.safe_load(self.cfg.read_text(encoding="utf-8")), new)
+
+    def test_backup_lands_in_hermes_backups_dir(self):
+        before = self.cfg.read_bytes()
+        backup = self.sel.backup_config()
+        self.assertEqual(backup.parent, self.home / "backups" / "config")
+        self.assertTrue(backup.name.startswith("config.yaml.bak."))
+        self.assertEqual(backup.read_bytes(), before)
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+        self.assertEqual(sorted(p.name for p in self.home.glob("config.yaml.bak*")), [])
 
 
 if __name__ == "__main__":

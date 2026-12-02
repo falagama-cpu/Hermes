@@ -18,6 +18,20 @@ foram escritos para outra API: em `1e93fd6` davam 2 falhas + 2 erros (49 testes)
 | B3 | **Parcial**: `warn_empty_moa_references(count)` existia (merge `75417e8`); o teste a chamava sem argumento e esperava outro texto | `TypeError: warn_empty_moa_references() missing 1 required positional argument: 'count'` |
 | B4 | **Defeito real**: família reprovada voltava a ser escolhida como ref do MoA | `AssertionError: 'tencent/hy4-flash-20261116' unexpectedly found in {...}` |
 
+## 0a. V5.2.7 (branch `fix/v5.2.7`, 02/12)
+
+Seletor sha256 `0000f91ba3cf786cf9dc2acf96d3cc45749cdd8b42f6ef931a442961fbfa1b3a`, banner `5.2.7`. Muda só a gravação: `atomic_write_yaml` preserva comentários,
+ordem e aspas (ruamel round-trip sobre o documento atual, só nós alterados; YAML simples se o
+ruamel faltar ou a releitura divergir) e `backup_config` grava em `backups/config/` (0600).
+
+| Suíte | Resultado |
+|---|---|
+| `test_v5_unified.py` | `Ran 84 tests` — `OK (expected failures=1)` (A1) |
+| `T13V527ConfigWrite` | 5 testes: comentários/ordem/linhas intocadas, `mode: off` não regravado, chaves removidas/novas, sem ruamel, backup no diretório do Hermes. Contra a 5.2.6 (`c4e5769`): `FAILED (failures=3)` — só a queda para YAML simples sem ruamel já passava |
+| Ensaio com o config real (cópia) | config gravado em produção às 23:46 reaplicado sobre a cópia anterior: releitura idêntica, **37** linhas diferentes (a 5.2.6 mudou **401**) |
+
+LIVE/rodada de produção da V5.2.7: **pendente** (a primeira é o próximo cron após a instalação).
+
 ## 1. Correções V5.2.6 (branch `fix/v5.2.6`, commit `fa369f7`)
 
 Seletor sha256 `33fc5cd345f5ad4d3fd5850304419225cb5d1ea22a02b8291c3f67f13d7f6022`,
@@ -106,6 +120,18 @@ final da produção chamava `git` com subprocess bloqueado e o script caiu depoi
 do `summary.json`; o resumo foi refeito por `postprocess.py` a partir dos arquivos gravados, sem
 nova chamada, e o harness foi corrigido. A cópia do `auth.json` foi zerada e removida.
 
+**Rodada de produção da V5.2.6 — 2026-12-01 23:45:49-23:46:53, autorizada.** `hermes -p pesquisa
+cron run 434da96600ea` (mesmo wrapper e caminho do cron). Status `ok`, `failure_streak` 0 (a
+rodada das 18:00, ainda na 5.2.3, tinha saído com exit 4). 14 probes, nenhuma rota repetida;
+Cloudflare 4006 desligou a fonte após 1 chamada; `gemini-3-flash-preview` deu 429 de cota diária
+(respondera 200 na LIVE dry-run 25 min antes). Gravado: MAIN flint e MOA laguna mantidos; FB
+nemotron-lightning, `gemini-3.5-flash`, ernie-5.5; refs `gemini-2.5-flash-lite` e
+`nemotron-3.5-bolt-e4b`, iguais nos dois blocos; as duas rotas Cloudflare saíram. Fora dos campos
+de modelo o config ficou igual (comparação PyYAML), mas o texto mudou 401 linhas por
+reformatação, e o log apontou o backup num caminho que o Hermes já tinha movido para
+`backups/config/` — as duas coisas corrigidas na V5.2.7. Warm-ups pós-gravação 200; restart do
+`hermes-gateway` concluído às 23:48:45 (o gateway esperou a sessão ativa terminar).
+
 ## 5. Prova de equivalência da unificação (27/11)
 
 | Verificação | Resultado |
@@ -142,8 +168,8 @@ nova chamada, e o harness foi corrigido. A cópia do `auth.json` foi zerada e re
 
 ## 8. Pendências
 
-- Instalação em produção (gravação real, restart, cron): exige autorização.
-- Commit e push da branch `fix/v5.2.6`: exige autorização.
+- V5.2.6: publicada (main `c4e5769`) e instalada em 01/12 23:34; sem pendências.
+- V5.2.7: rodada real pendente — a primeira é o cron seguinte à instalação.
 
 ## 9. Referências
 

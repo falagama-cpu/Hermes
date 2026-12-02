@@ -14,6 +14,7 @@ import copy
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -62,7 +63,9 @@ class AuditCopies(unittest.TestCase):
     def test_known_versions_are_identified_by_sha(self):
         cur = AC.identify(SELECTOR.read_bytes())
         self.assertIsNotNone(cur["known"], "sha do seletor atual fora de KNOWN")
-        self.assertIn("5.2.6", cur["identity"])
+        banner = re.search(rb'^SELECTOR_VERSION = "([^"]+)"', SELECTOR.read_bytes(), re.M).group(1).decode()
+        self.assertIn(banner, cur["identity"])           # rótulo de KNOWN = banner do próprio seletor
+        self.assertIn("V5.2.6", AC.identify(git_blob("c4e5769"))["identity"])
         self.assertIn("V5.2.5", AC.identify(git_blob("640d7fc"))["identity"])
         self.assertIn("1e93fd6", AC.identify(git_blob("1e93fd6"))["identity"])
 
@@ -196,6 +199,23 @@ class Runner(unittest.TestCase):
         self.assertEqual(r.results["live"]["state"], VR.SKIPPED)      # nunca PASS
         self.assertEqual(r.results["push"]["state"], VR.BLOCKED)
         self.assertEqual(prog["final"], "VALIDATED_PENDING_AUTHORIZATION")
+
+    def test_all_external_steps_with_evidence_end_deployed_never_pass(self):
+        steps = [VR.Check("live", "live", "L"), VR.Check("install", "operational", "I"),
+                 VR.Check("push", "publish", "P")]
+        evs = []
+        for ev_id in ("live.evidence", "install.evidence", "publish.evidence"):
+            self.outcome[ev_id] = VR.PASS
+            evs.append(VR.Check(ev_id, "static", ev_id, self.fn(ev_id), volatile=True))
+        r = self.runner(evs + steps)
+        prog = r.execute()
+        for cid in ("live", "install", "push"):
+            self.assertEqual(r.results[cid]["state"], VR.SKIPPED)
+        self.assertEqual(prog["final"], "VALIDATED_DEPLOYED")
+        self.outcome["install.evidence"] = VR.BLOCKED          # outra versão instalada
+        r = self.runner(evs + steps)
+        self.assertEqual(r.execute()["final"], "VALIDATED_PENDING_AUTHORIZATION")
+        self.assertEqual(r.results["install"]["state"], VR.BLOCKED)
 
     def test_finding_is_fixed_then_reopened_with_the_same_id(self):
         self.outcome["one"] = VR.FAIL
