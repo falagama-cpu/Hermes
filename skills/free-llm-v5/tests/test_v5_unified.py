@@ -264,13 +264,36 @@ class T4Invariants(Base):
 class T8V524Corrections(Base):
     """Regressões B1-B4 da rodada LIVE V5.2.3."""
 
+    # Corpo REAL (sanitizado) do gemini-2.5-flash na rodada LIVE de 01/12/2026: modelo de
+    # raciocínio truncado por max_tokens=8 — content ausente, completion_tokens=0, mas
+    # total_tokens > prompt_tokens (os tokens foram gastos no raciocínio oculto).
+    GEMINI_LENGTH = {"choices": [{"finish_reason": "length", "index": 0, "message": {"role": "assistant"}}],
+                     "created": 1796166181, "id": "xxxxxxxx", "model": "gemini-2.5-flash",
+                     "object": "chat.completion",
+                     "usage": {"completion_tokens": 0, "prompt_tokens": 2, "total_tokens": 6}}
+
+    def validate(self, body):
+        """validate_chat_completion(raw: bytes) -> (ok, motivo). Devolve SÓ o veredito:
+        assertTrue na tupla passaria sempre (tupla não vazia é verdadeira)."""
+        ok, why = self.sel.validate_chat_completion(json.dumps(body).encode("utf-8"))
+        self.assertIsInstance(ok, bool)
+        return ok
+
     def test_b1_accepts_length_when_usage_proves_generated_tokens(self):
-        model = {"_model_id": "gemini-thinking"}
-        response = {
-            "choices": [{"finish_reason": "length"}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 0, "total_tokens": 15},
-        }
-        self.assertTrue(self.sel.validate_chat_completion(response, model))
+        self.assertIs(self.validate(self.GEMINI_LENGTH), True)
+
+    def test_b1_rejects_length_without_generated_tokens(self):
+        body = copy.deepcopy(self.GEMINI_LENGTH)
+        body["usage"]["total_tokens"] = body["usage"]["prompt_tokens"]
+        self.assertIs(self.validate(body), False)
+
+    def test_b1_still_rejects_empty_stop_and_choice_without_message(self):
+        stop = copy.deepcopy(self.GEMINI_LENGTH)
+        stop["choices"][0]["finish_reason"] = "stop"
+        self.assertIs(self.validate(stop), False)
+        no_msg = copy.deepcopy(self.GEMINI_LENGTH)
+        del no_msg["choices"][0]["message"]
+        self.assertIs(self.validate(no_msg), False)
 
     def test_b2_empty_refs_clear_stale_config_references(self):
         config = {
@@ -283,17 +306,36 @@ class T8V524Corrections(Base):
         self.assertEqual(result["moa"]["reference_models"], [])
         self.assertEqual(result["moa"]["presets"]["default"]["reference_models"], [])
 
-    def test_b3_logs_when_final_moa_reference_list_is_empty(self):
+    def warnings_for(self, *counts):
+        """Avisos emitidos por warn_empty_moa_references(count) numa rodada nova."""
+        self.sel.begin_round()
         previous_disable = logging.root.manager.disable
         logging.disable(logging.NOTSET)
         try:
             with self.assertLogs(level="WARNING") as logs:
-                self.sel.warn_empty_moa_references()
+                logging.warning("sentinela")
+                for c in counts:
+                    self.sel.warn_empty_moa_references(c)
         finally:
             logging.disable(previous_disable)
-        self.assertEqual(logs.output, [
-            "WARNING:root:MOA REFERENCE MODELS: lista final vazia; não preservando referências antigas."
+            self.sel.end_round()
+        return logs.output[1:]
+
+    def test_b3_logs_when_final_moa_reference_list_is_empty(self):
+        self.assertEqual(self.warnings_for(0), [
+            "WARNING:root:MoA sem modelos de referência aprovados. Agregador operará sem referências."
         ])
+
+    def test_b3_partial_and_complete_reference_lists(self):
+        partial = self.warnings_for(1)
+        self.assertEqual(len(partial), 1)
+        self.assertIn("1/2", partial[0])
+        self.assertNotIn("sem modelos de referência", partial[0])
+        self.assertEqual(self.warnings_for(2), [])
+
+    def test_b3_warns_once_per_round(self):
+        self.assertEqual(len(self.warnings_for(0, 0, 1)), 1)
+        self.assertEqual(len(self.warnings_for(0)), 1)  # begin_round() zera a flag
 
     def test_b4_rejected_families_are_not_reselected_as_moa_references(self):
         s = self.sel
@@ -790,6 +832,363 @@ class T11SourceBreaker(Base):
     def test_main_still_fail_closed_when_everything_is_down(self):
         rc, _ = self.run_round(lambda m: self.DOWN)
         self.assertEqual(rc, self.sel.EXIT_SELECTION_ABORTED)
+
+
+LIVE_DAY = json.loads((HERE / "fixtures" / "live_20261201.json").read_text(encoding="utf-8"))
+
+
+class T12V526Interactions(Base):
+    """V5.2.6 — correções B2-B10 e suas interações, sobre o dia REAL de 01/12/2026
+    (fixtures/live_20261201.json: pool após quarentena, anotado com AA/BenchLM, e o veredito
+    real de cada um dos 58 probes da rodada LIVE). Invariantes checados em TODA rodada:
+    nenhuma rota sondada 2x; toda entrada gravada pelo seletor foi aprovada no probe."""
+
+    OK = {"ok": True, "http_status": 200, "latency_ms": 100}
+    DOWN = {"ok": False, "http_status": 503, "reason": "HTTP 503"}
+    VERDICT = {(v["source"], v["model"]): v["result"] for v in LIVE_DAY["verdicts"]}
+
+    def setUp(self):
+        ms = self.home / "model-selector"
+        shutil.rmtree(ms, ignore_errors=True)
+        ms.mkdir()
+        for f in self.home.glob("config.yaml*"):
+            f.unlink()
+
+    def live(self, m):
+        return dict(self.VERDICT.get((m["_source"], m["_model_id"]),
+                                     {"ok": False, "reason": "sem veredito LIVE"}))
+
+    def models(self):
+        return copy.deepcopy(LIVE_DAY["models"])
+
+    def entry(self, model_id):
+        m = next(x for x in LIVE_DAY["models"] if x["_model_id"] == model_id)
+        return {"provider": m["_provider"], "model": m["_model_id"], "base_url": "x"}
+
+    def run_live(self, oracle, config, dry_run=False, budget=None):
+        """Rodada completa sem rede. oracle(model, calls) -> resultado do probe.
+        Devolve (rc, calls, config_gravado|None, bytes_antes, bytes_depois, logs)."""
+        from unittest import mock
+        import yaml
+        calls = []
+
+        def fake_warmup(label, model, timeout_s=15, **kw):
+            res = dict(oracle(model, calls))
+            if label == "probe":
+                calls.append((model["_source"], model["_model_id"], bool(res.get("ok"))))
+            return res
+
+        cfg = self.home / "config.yaml"
+        cfg.write_text(yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        watched = [cfg] + [self.home / "model-selector" / n for n in
+                           ("state.json", "history.jsonl", "reliability.json")]
+        before = {p.name: p.read_bytes() for p in watched if p.exists()}
+        argv = ["sel", "--force", "--no-restart"] + (["--dry-run"] if dry_run else [])
+        patches = [
+            mock.patch.object(self.sel, "collect_models", return_value=self.models()),
+            mock.patch.object(self.sel, "_load_not_free", return_value={}),
+            mock.patch.object(self.sel, "load_reliability", return_value={}),
+            mock.patch.object(self.sel, "warmup_model", side_effect=fake_warmup),
+            mock.patch.object(self.sel.aa_scores, "annotate", return_value=dict(
+                LIVE_DAY["aa_status"], total=len(LIVE_DAY["models"]))),
+            mock.patch.object(self.sel.benchlm_scores, "annotate", return_value=dict(
+                LIVE_DAY["benchlm_status"])),
+            mock.patch.object(self.sel.subprocess, "run", side_effect=AssertionError("subprocess")),
+            mock.patch.object(self.sel.os, "kill", side_effect=AssertionError("os.kill")),
+            mock.patch.object(sys, "argv", argv),
+        ]
+        if budget is not None:
+            patches.append(mock.patch.object(self.sel, "PROBE_ROUND_BUDGET", budget))
+        previous_disable = logging.root.manager.disable
+        logging.disable(logging.NOTSET)
+        try:
+            with contextlib.ExitStack() as st:
+                for p in patches:
+                    st.enter_context(p)
+                logs = st.enter_context(self.assertLogs(level="INFO"))
+                st.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                logging.info("início")
+                rc = self.sel.main()
+        finally:
+            logging.disable(previous_disable)
+        after = {p.name: p.read_bytes() for p in watched if p.exists()}
+        # Só uma rodada que GRAVOU (rc 0 fora do dry-run) tem config novo a verificar; em
+        # abort o contrato é o arquivo intacto (before == after, checado pelos testes).
+        written = (yaml.safe_load(cfg.read_text(encoding="utf-8"))
+                   if rc == 0 and not dry_run else None)
+        self.assert_invariants(calls, written)
+        return rc, calls, written, before, after, logs.output
+
+    def assert_invariants(self, calls, written):
+        routes = [(s, m) for s, m, _ in calls]
+        self.assertEqual(len(routes), len(set(routes)), f"rota sondada 2x: {routes}")
+        if written is None:
+            return
+        approved = {m for _, m, ok in calls if ok}
+        for role, e in self.sel._selector_entries(written, include_refs=True):
+            if e.get("model") in ("antes",):
+                continue
+            self.assertIn(e.get("model"), approved, f"{role} gravado sem aprovação no probe")
+
+    @staticmethod
+    def refs(cfg):
+        moa = cfg.get("moa") or {}
+        preset = ((moa.get("presets") or {}).get("default") or {})
+        return ([r["model"] for r in moa.get("reference_models") or []],
+                [r["model"] for r in preset.get("reference_models") or []])
+
+    BASE_CFG = {"model": {"default": "antes", "provider": "p"}}
+
+    # --- B5 / B4 / B6 / B8 no dia real -----------------------------------------------------
+    def test_c6_live_day_fills_all_fallbacks(self):
+        """B5: com os vereditos reais de 01/12 a V5.2.3/5.2.5 abortava (exit 3) com 16 rotas
+        aprováveis nunca sondadas. Agora completa os 3 fallbacks, todos aprovados."""
+        rc, calls, cfg, *_ = self.run_live(lambda m, c: self.live(m), dict(self.BASE_CFG))
+        self.assertEqual(rc, 0)
+        fbs = cfg["fallback_providers"]
+        self.assertEqual(len(fbs), self.sel.FALLBACK_COUNT)
+        fams = [self.sel._entry_family(e, self.models()) for e in fbs]
+        main_fam = self.sel._entry_family({"model": cfg["model"]["default"],
+                                           "provider": cfg["model"]["provider"]}, self.models())
+        self.assertEqual(len(set(fams)), len(fams))
+        self.assertNotIn(main_fam, fams)
+        self.assertLessEqual(len(calls), self.sel.PROBE_ROUND_BUDGET)
+
+    def test_c9_cloudflare_4006_cuts_the_source(self):
+        """B8: o 4006 é cota da CONTA — depois do 1º 4006 nenhuma rota Cloudflare é sondada
+        na rodada (403/400 de um modelo específico continuam sendo falhas só daquele modelo)."""
+        rc, calls, *_ = self.run_live(lambda m, c: self.live(m), dict(self.BASE_CFG), dry_run=True)
+        self.assertEqual(rc, 0)
+        cf = [m for s, m, _ in calls if s == "cloudflare"]
+        first_4006 = next(i for i, m in enumerate(cf)
+                          if self.VERDICT[("cloudflare", m)].get("account_quota"))
+        self.assertEqual(cf[first_4006 + 1:], [])
+        self.assertIn("cloudflare", self.sel._ROUND_DEAD_SOURCES)
+
+    def test_c14_moa_conflict_is_not_a_rejection(self):
+        """B6: no dia real o MOA calculado (flint) virou o MAIN após os Gemini pagos; o conflito
+        não pode gastar tentativa nem marcar a família do MAIN como reprovada."""
+        rc, calls, cfg, _, _, logs = self.run_live(lambda m, c: self.live(m), dict(self.BASE_CFG))
+        self.assertEqual(rc, 0)
+        main = cfg["model"]["default"]
+        self.assertFalse(self.sel.family_rejected(
+            self.sel._entry_family({"model": main, "provider": cfg["model"]["provider"]}, self.models())))
+        self.assertFalse([l for l in logs if "MOA " + main in l and "reprovado" in l], logs)
+        self.assertEqual(sum(1 for _, m, _ in calls if m == main), 1)
+
+    def test_c7_all_fallbacks_fail_aborts_without_writing(self):
+        """B5 (segurança): só MAIN e MOA aprovam -> esgota os candidatos e aborta (exit 3)
+        com config/state/history/reliability byte a byte, sem subprocesso nem kill."""
+        def oracle(m, calls):
+            r = self.live(m)
+            if r.get("not_free") or r.get("account_quota"):
+                return r
+            return self.OK if sum(1 for *_, ok in calls if ok) < 2 else self.DOWN
+        cfg = dict(self.BASE_CFG, fallback_providers=[self.entry("poolside/laguna-xs-2.1")])
+        rc, calls, _, before, after, _ = self.run_live(oracle, cfg)
+        self.assertEqual(rc, self.sel.EXIT_SELECTION_ABORTED)
+        self.assertEqual(before, after)
+        self.assertGreater(len(calls), 5)  # procurou além da 1ª leva antes de desistir
+
+    def test_probe_budget_caps_http_calls(self):
+        """D3: teto de probes por rodada; nada além dele, e nada sem probe é gravado."""
+        rc, calls, *_ = self.run_live(lambda m, c: self.DOWN if m["_source"] == "nvidia" else self.live(m),
+                                      dict(self.BASE_CFG), dry_run=True, budget=6)
+        self.assertLessEqual(len(calls), 6)
+        self.assertIn(rc, (0, self.sel.EXIT_SELECTION_ABORTED))
+
+    # --- B2 x B3: refs antigas revalidadas ------------------------------------------------
+    def refs_oracle(self, good_old, bad_old):
+        """MAIN/MOA/fallbacks aprovam (5 primeiros sucessos); toda ref NOVA reprova; ref
+        antiga 'good_old' aprova e 'bad_old' reprova."""
+        def oracle(m, calls):
+            r = self.live(m)
+            if m["_model_id"] in good_old:
+                return self.OK
+            if m["_model_id"] in bad_old or r.get("not_free") or r.get("account_quota"):
+                return self.DOWN if m["_model_id"] in bad_old else r
+            return self.OK if sum(1 for *_, ok in calls if ok) < 5 else self.DOWN
+        return oracle
+
+    def cfg_with_refs(self, moa_refs, preset_refs):
+        return dict(self.BASE_CFG, moa={
+            "reference_models": [self.entry(r) for r in moa_refs],
+            "presets": {"default": {"reference_models": [self.entry(r) for r in preset_refs]}}})
+
+    def test_c1_old_refs_revalidated_kept_and_dropped(self):
+        good, bad = "stepfun-ai/step-5-preview", "liquid/lfm-3-1.7b:free"
+        rc, calls, cfg, *_ , logs = self.run_live(self.refs_oracle({good}, {bad}),
+                                                  self.cfg_with_refs([good, bad], [good, bad]))
+        self.assertEqual(rc, 0)
+        moa_refs, preset_refs = self.refs(cfg)
+        self.assertEqual(moa_refs, preset_refs)
+        self.assertNotIn(bad, moa_refs)
+        used_elsewhere = good in [f["model"] for f in cfg["fallback_providers"]]
+        self.assertEqual(good in moa_refs, not used_elsewhere)
+        self.assertEqual(sum(1 for _, m, _ in calls if m == bad), 1)
+        if moa_refs == []:
+            self.assertTrue(any(self.sel.MOA_NO_REFS_WARNING in l for l in logs))
+
+    def test_c2_all_old_refs_fail_writes_empty_refs_and_warns(self):
+        a, b = "stepfun-ai/step-5-preview", "liquid/lfm-3-1.7b:free"
+        rc, calls, cfg, *_, logs = self.run_live(self.refs_oracle(set(), {a, b}),
+                                                 self.cfg_with_refs([a, b], [a]))
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.refs(cfg), ([], []))
+        self.assertTrue(any(self.sel.MOA_NO_REFS_WARNING in l for l in logs), logs)
+
+    def test_c3_divergent_holders_probed_once_written_identically(self):
+        a, b = "stepfun-ai/step-5-preview", "nvidia/nemotron-3.5-bolt-e4b"
+        rc, calls, cfg, *_ = self.run_live(self.refs_oracle({a, b}, set()),
+                                           self.cfg_with_refs([a], [b]))
+        self.assertEqual(rc, 0)
+        moa_refs, preset_refs = self.refs(cfg)
+        self.assertEqual(moa_refs, preset_refs)
+        for m in (a, b):
+            self.assertLessEqual(sum(1 for _, x, _ in calls if x == m), 1)
+
+    def test_c4_old_ref_of_rejected_family_is_not_probed_again(self):
+        """B2 x B4: ref antiga cuja família já reprovou nesta rodada (aqui o MAIN Gemini pago)
+        sai sem novo probe."""
+        rejected = "gemini-4-neon"
+        rc, calls, cfg, *_ = self.run_live(lambda m, c: self.live(m), self.cfg_with_refs([rejected], []))
+        self.assertEqual(rc, 0)
+        self.assertEqual(sum(1 for _, m, _ in calls if m == rejected), 1)
+        self.assertNotIn(rejected, self.refs(cfg)[0])
+
+    # --- B9: legado só como candidato sondado ---------------------------------------------
+    def test_c8_legacy_fallback_never_written_untested_and_never_blocks(self):
+        """B9: com 1 fallback aprovado + legado elegível a V5.2.5 bloqueava a rodada (exit 4).
+        Agora o legado é só mais um candidato: nunca gravado sem probe, nunca bloqueia."""
+        legacy = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+
+        def oracle(m, calls):
+            r = self.live(m)
+            if m["_model_id"] == legacy or r.get("not_free") or r.get("account_quota"):
+                return self.DOWN if m["_model_id"] == legacy else r
+            return self.OK if sum(1 for *_, ok in calls if ok) < 3 else self.DOWN
+        cfg = dict(self.BASE_CFG, fallback_providers=[self.entry(legacy)])
+        rc, calls, written, *_ = self.run_live(oracle, cfg)
+        self.assertEqual(rc, 0)
+        self.assertNotIn(legacy, [f["model"] for f in written["fallback_providers"]])
+        self.assertGreaterEqual(len(written["fallback_providers"]), 1)
+
+    # --- B10 / I3 / S1 / gate (unidade) ----------------------------------------------------
+    def google(self, i=1):
+        return {"_model_id": f"gemini-x{i}", "_source": "google", "_family": f"gemini-x{i}",
+                "_provider": "google"}
+
+    def test_c10_route_probed_once_per_round(self):
+        from unittest import mock
+        s = self.sel
+        quota = {"ok": False, "http_status": 429, "quota_exhausted": True,
+                 "reason": "google: cota diária esgotada (429)"}
+        with mock.patch.object(s, "warmup_model", return_value=dict(quota)) as w, \
+             mock.patch.object(s, "record_reliability") as rr:
+            s.begin_round()
+            try:
+                self.assertFalse(s.probe_ok(self.google()))
+                self.assertFalse(s.probe_ok(self.google()))
+            finally:
+                s.end_round()
+        self.assertEqual(w.call_count, 1)
+        self.assertEqual(s._SOURCE_FAILS.get("google"), 1)
+        self.assertNotIn("google", s._ROUND_DEAD_SOURCES)
+        rr.assert_not_called()  # cota não conta para a quarentena
+
+    def test_c10_cached_google_result_never_feeds_breaker(self):
+        """B10 fora de rodada: o replay do _PROBE_CACHE não é uma nova falha real."""
+        from unittest import mock
+        import urllib.error
+        s = self.sel
+        s.begin_round(); s.end_round()
+
+        def http_429(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 429, "x", {}, io.BytesIO(b'{"limit": 20}'))
+        with mock.patch.object(s.urllib.request, "urlopen", side_effect=http_429) as u, \
+             mock.patch.object(s, "_resolve_key", return_value="k"), \
+             mock.patch.object(s, "config_entry", return_value={"model": "gemini-x1", "provider": "google",
+                                                                "base_url": "https://x"}), \
+             mock.patch.object(s, "record_reliability") as rr:
+            s.probe_ok(self.google())
+            s.probe_ok(self.google())
+        self.assertEqual(u.call_count, 1)
+        self.assertEqual(s._SOURCE_FAILS.get("google"), 1)
+        self.assertEqual(rr.call_count, 0)
+
+    def test_c11_missing_credential_kills_source_without_rejecting_family(self):
+        from unittest import mock
+        s = self.sel
+        with mock.patch.object(s, "_resolve_key", return_value=None), \
+             mock.patch.object(s, "config_entry", return_value={"model": "gemini-x1", "provider": "google",
+                                                                "base_url": "https://x"}), \
+             mock.patch.object(s, "record_reliability") as rr:
+            s.begin_round()
+            try:
+                self.assertFalse(s.probe_ok(self.google(1)))
+                self.assertFalse(s._counts_as_attempt())
+                self.assertFalse(s.probe_ok(self.google(2)))
+            finally:
+                s.end_round()
+        self.assertIn("google", s._ROUND_DEAD_SOURCES)
+        self.assertFalse(s.family_rejected("gemini-x1"))
+        self.assertEqual(s._SOURCE_FAILS.get("google", 0), 0)
+        rr.assert_not_called()
+
+    def test_c12_final_gate_blocks_any_unprobed_entry(self):
+        from unittest import mock
+        s = self.sel
+        models = self.models()
+        a, b, c = (models[0], models[1], models[2])
+        entry = lambda m: {"provider": m["_provider"], "model": m["_model_id"], "base_url": "x"}
+        cfg = {"model": {"default": a["_model_id"], "provider": a["_provider"]},
+               "moa": {"aggregator": entry(b), "reference_models": [],
+                       "presets": {"default": {"aggregator": entry(b), "reference_models": []}}},
+               "auxiliary": {"moa_aggregator": entry(b), "moa_reference": entry(b)},
+               "fallback_providers": [entry(c)]}
+        with mock.patch.object(s, "warmup_model", return_value=dict(self.OK)), \
+             mock.patch.object(s, "record_reliability"):
+            s.begin_round()
+            try:
+                for m in (a, b, c):
+                    s.probe_ok(m)
+                self.assertIsNone(s.final_probe_gate(cfg, models, False))
+                bad = copy.deepcopy(cfg)
+                bad["moa"]["presets"]["default"]["reference_models"] = [entry(models[3])]
+                self.assertIn("REF1(preset)", s.final_probe_gate(bad, models, False))
+                bad = copy.deepcopy(cfg)
+                bad["fallback_providers"].append(entry(models[4]))
+                self.assertIn("FB2", s.final_probe_gate(bad, models, False))
+                self.assertIsNotNone(s.final_probe_gate(cfg, models, True))
+            finally:
+                s.end_round()
+        self.assertIsNotNone(s.final_probe_gate(cfg, models, False))  # sem rodada = sem prova
+
+    def test_c13_begin_round_clears_all_round_state(self):
+        s = self.sel
+        s._PROBE_PASSED.add("x"); s._PROBE_CACHE["x"] = {"ok": True}
+        s._ROUND_REJECTED_FAMILIES.add("f"); s._ROUND_DEAD_SOURCES.add("google")
+        s._SOURCE_FAILS["google"] = 2; s._PROBE_REJECTIONS.append({})
+        s.begin_round()
+        try:
+            for st in (s._PROBE_PASSED, s._PROBE_CACHE, s._ROUND_REJECTED_FAMILIES,
+                       s._ROUND_DEAD_SOURCES, s._SOURCE_FAILS, s._PROBE_REJECTIONS, s._ROUND_PROBES):
+                self.assertFalse(st)
+            self.assertIsNotNone(s._ROUND_PROBES)
+        finally:
+            s.end_round()
+        self.assertIsNone(s._ROUND_PROBES)
+
+    def test_b4_alive_compares_canonical_families(self):
+        s = self.sel
+        s.begin_round()
+        try:
+            s._ROUND_REJECTED_FAMILIES.add(s.canonical_family("tencent/hy4-flash-20261116"))
+            pool = [{"_model_id": "a", "_source": "nous", "_family": "tencent/hy4-flash-20261116"},
+                    {"_model_id": "b", "_source": "nous", "_family": "outra/fam"}]
+            self.assertEqual([m["_model_id"] for m in s._alive(pool, set())], ["b"])
+        finally:
+            s.end_round()
 
 
 if __name__ == "__main__":

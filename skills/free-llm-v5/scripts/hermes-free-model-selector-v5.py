@@ -910,23 +910,23 @@ def _score_role_raw(model: Dict[str, Any], role: str) -> float:
 # final = score por habilidade/contexto MENOS a penalidade por latência/falhas.
 # Flag global para evitar múltiplos avisos de referências vazias na mesma rodada
 _MOA_REFS_WARNED: bool = False
+# V5.2.6 (B3): texto exigido no procedimento LIVE quando nenhuma ref foi aprovada.
+MOA_NO_REFS_WARNING = "MoA sem modelos de referência aprovados. Agregador operará sem referências."
 
 
 def warn_empty_moa_references(count: int) -> None:
-    """Emite aviso quando poucos ou nenhum reference model foi encontrado.
-
-    Apenas avisa uma vez por rodada (flag _MOA_REFS_WARNED).
-    """
+    """B3: avisa uma vez por rodada (flag _MOA_REFS_WARNED, zerada por begin_round) quando
+    o MoA ficou com menos reference models APROVADOS no probe que MOA_REFERENCE_COUNT.
+    count = refs aprovadas (nunca refs antigas não sondadas). 0 → texto exigido; parcial →
+    aviso distinto; completo (ou MOA_REFERENCE_COUNT=0) → nada."""
     global _MOA_REFS_WARNED
-    if _MOA_REFS_WARNED:
+    if _MOA_REFS_WARNED or MOA_REFERENCE_COUNT <= 0 or count >= MOA_REFERENCE_COUNT:
         return
-    if count < MOA_REFERENCE_COUNT:
-        logging.warning(
-            "MoA: apenas %d/%d reference models encontrados "
-            "(pool insuficiente após MAIN/MOA/fallbacks)."
-            " Considere aumentar MOA_REFERENCE_COUNT ou verificar fontes adicionais.",
-            count, MOA_REFERENCE_COUNT
-        )
+    if count <= 0:
+        logging.warning(MOA_NO_REFS_WARNING)
+    else:
+        logging.warning("MoA com só %d/%d modelos de referência aprovados. Agregador operará "
+                        "com referências parciais.", count, MOA_REFERENCE_COUNT)
     _MOA_REFS_WARNED = True
 
 
@@ -2236,7 +2236,10 @@ def choose_moa_references(
     """Top-N para moa.reference_models: famílias distintas entre si e do
     MAIN/aggregator (perspectivas diferentes = o ponto do MoA); papel "moa"
     (intel-pesado). Prefere fabricante inédito (+8) e provider inédito (+3);
-    repete fabricante só se não houver alternativa."""
+    repete fabricante só se não houver alternativa. V5.2.6 (B4): famílias reprovadas
+    nesta rodada nunca são candidatas (comparação canônica), qualquer que seja o chamador."""
+    rejected = _canon_families(_ROUND_REJECTED_FAMILIES)
+    models = [m for m in models if canonical_family(m["_family"]) not in rejected]
     selected: List[Dict[str, Any]] = []
     families = set(used_families)
     sources = set(used_sources)
@@ -2352,13 +2355,19 @@ def choose_fallbacks(
     models: List[Dict[str, Any]],
     used_families: Set[str],
     used_sources: Set[str],
+    profiles: Optional[List[Tuple[str, str, str]]] = None,
+    prior: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
+    """V5.2.6 (I5): `profiles` restringe aos perfis ainda vagos e `prior` (fallbacks já
+    aprovados) entra no cálculo de redundância/provedor repetido — sem eles, o comportamento
+    é o de sempre (os 3 perfis, nada aprovado ainda)."""
 
     selected: List[Dict[str, Any]] = []
+    prior = list(prior or [])
     families = set(used_families)
     sources = set(used_sources)
 
-    for profile_name, label, role in FALLBACK_PROFILES:
+    for profile_name, label, role in (FALLBACK_PROFILES if profiles is None else profiles):
         candidates = family_candidates(
             models,
             role,
@@ -2378,7 +2387,7 @@ def choose_fallbacks(
             key=lambda model: fallback_score(
                 model,
                 role,
-                selected,
+                prior + selected,
                 sources,
             ),
             reverse=True,
@@ -2391,7 +2400,7 @@ def choose_fallbacks(
         chosen["_fallback_score"] = fallback_score(
             chosen,
             role,
-            selected,
+            prior + selected,
             sources,
         )
 
@@ -2399,7 +2408,7 @@ def choose_fallbacks(
         families.add(chosen["_family"])
         sources.add(chosen["_source"])
 
-        if len(selected) >= FALLBACK_COUNT:
+        if len(prior) + len(selected) >= FALLBACK_COUNT:
             break
 
     return selected
@@ -2633,7 +2642,7 @@ def apply_config(
       - model.default / model.provider / model.base_url
       - moa.aggregator + moa.presets.default.aggregator  (MOA/REVIEW)
       - moa.reference_models + moa.presets.default.reference_models
-        (só se moa_refs não-vazio; senão preserva o que existe)
+        (moa_refs=None preserva; lista, mesmo vazia, substitui nos dois lugares)
       - auxiliary.moa_aggregator + auxiliary.moa_reference
       - fallback_providers  (cadeia completa, SEM repetir o MAIN)
 
@@ -2670,8 +2679,10 @@ def apply_config(
     moa_cfg["aggregator"] = copy.deepcopy(agg)
 
     # Reference models: formato {provider, model, base_url, [key_env], enabled}.
+    # V5.2.6 (B2): moa_refs=None não mexe nas refs (MOA_REFERENCE_COUNT=0); uma lista — mesmo
+    # vazia — substitui as refs nos DOIS lugares (só refs aprovadas no probe chegam aqui).
     ref_cfg: Optional[List[Dict[str, Any]]] = None
-    if moa_refs:
+    if moa_refs is not None:
         ref_cfg = []
         for ref in moa_refs:
             e = config_entry(ref)
@@ -2985,75 +2996,217 @@ def config_roles(config: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
     return roles
 
 
-def filter_preserved_refs(config: Dict[str, Any], models: List[Dict[str, Any]],
-                          rejected: Optional[Set[str]] = None) -> int:
-    """Sem refs novas, apply_config preserva as refs antigas: remove as que repetem
-    família de outro papel (ou entre si). V5.2.3: remove também as de família REPROVADA
-    nesta rodada (inclusive alias em outro provedor — o filtro é por família canônica) e as
-    que não estão no pool elegível atual (não-free, quarentena, não descobertas).
-    Devolve quantas restaram."""
-    rejected = rejected or set()
-    moa = config.get("moa") or {}
-    if not isinstance(moa, dict):
-        return 0
-    taken = {_entry_family(e, models) for role, e in config_roles(config)
-             if not role.startswith("REF")}
-    holders = [moa]
-    preset = (moa.get("presets") or {}).get("default") if isinstance(moa.get("presets"), dict) else None
-    if isinstance(preset, dict):
-        holders.append(preset)
-    kept_n = 0
-    for holder in holders:
-        refs = holder.get("reference_models")
-        if not isinstance(refs, list):
-            continue
-        kept, seen = [], set(taken)
-        for r in refs:
-            fam = _entry_family(r, models) if isinstance(r, dict) else None
-            eligible = isinstance(r, dict) and find_current(models, r.get("model"), r.get("provider")) is not None
-            why = ("família reprovada nesta rodada" if fam in rejected
-                   else "fora do pool elegível atual" if fam and not eligible
-                   else "repete outro papel" if not fam or fam in seen else None)
-            if why is None and fam:
-                kept.append(r)
-                seen.add(fam)
-            else:
-                logging.warning("MoA: reference preservada %s removida (%s).",
-                                (r or {}).get("model") if isinstance(r, dict) else r, why)
-        holder["reference_models"] = kept
-        kept_n = len(kept) if holder is moa else kept_n
-    return kept_n
+def _source_level_failure() -> bool:
+    """O último probe reprovou por motivo da FONTE (sem credencial, cota da conta, fonte
+    desligada, teto de probes) — não do modelo: a família não é marcada como morta."""
+    return any(_LAST_PROBE.get(k) for k in ("no_credential", "account_quota", "source_dead",
+                                             "budget_exhausted"))
 
 
-def preserve_legacy_fallbacks(config: Dict[str, Any], models: List[Dict[str, Any]],
-                              taken: Set[str], rejected: Set[str], need: int) -> List[Dict[str, Any]]:
-    """V5.2.3 (R1): completa os fallbacks aprovados com fallbacks JÁ configurados que não
-    foram testados nesta rodada, desde que: estejam no pool elegível atual (regras existentes:
-    free, fora de quarentena), não sejam de família reprovada nesta rodada e não repitam a
-    família de outro papel. Cada um é marcado `_legacy_untested` e listado no relatório."""
-    kept: List[Dict[str, Any]] = []
-    for e in config.get("fallback_providers") or []:
-        if len(kept) >= need:
+def _budget_exhausted() -> bool:
+    return bool(_LAST_PROBE.get("budget_exhausted"))
+
+
+def _blocked_reason(model: Dict[str, Any], taken: Set[str], dead_families: Set[str]) -> Optional[str]:
+    """Motivo para pular um candidato SEM probe (None = pode ser sondado)."""
+    fam = canonical_family(model["_family"])
+    if fam in taken:
+        return "repete a família de outro papel"
+    if family_rejected(fam) or fam in _canon_families(dead_families):
+        return "família reprovada nesta rodada"
+    if model.get("_source") in _ROUND_DEAD_SOURCES:
+        return f"fonte {model.get('_source')} desligada nesta rodada"
+    return None
+
+
+def select_fallbacks(initial: List[Dict[str, Any]], models: List[Dict[str, Any]],
+                     used_families: Set[str], used_sources: Set[str],
+                     dead_families: Set[str]) -> List[Dict[str, Any]]:
+    """V5.2.6 (B5/B9): só fallbacks APROVADOS no probe. Sonda a seleção inicial e, enquanto
+    houver vaga, re-seleciona em levas (perfis vagos, diversidade sobre os já aprovados)
+    entre os candidatos vivos ainda não tentados, até preencher FALLBACK_COUNT ou esgotar.
+    Cada família é tentada no máximo uma vez (falha da FONTE libera a família para outra
+    rota); fallbacks legados do config elegíveis estão no pool e concorrem como qualquer
+    candidato — nenhum é gravado sem probe."""
+    approved: List[Dict[str, Any]] = []
+    tried: Set[str] = set()
+    base_taken = _canon_families(used_families)
+
+    def taken() -> Set[str]:
+        return base_taken | _canon_families(a["_family"] for a in approved)
+
+    def attempt(fb: Dict[str, Any]) -> None:
+        fam = canonical_family(fb["_family"])
+        if fam in tried:
+            return
+        tried.add(fam)
+        why = _blocked_reason(fb, taken(), dead_families)
+        if why:
+            logging.info("FALLBACK %s pulado sem probe (%s).", fb["_model_id"], why)
+            return
+        _LAST_PROBE.clear()
+        if probe_ok(fb):
+            approved.append(fb)
+            return
+        logging.warning("FALLBACK %s falhou no probe; descartado (%s).", fb["_model_id"],
+                        _LAST_PROBE.get("reason") or f"HTTP {_LAST_PROBE.get('http_status')}")
+        if _source_level_failure():
+            tried.discard(fam)  # a família pode ter outra rota numa fonte viva
+        else:
+            dead_families.add(fb["_family"])
+
+    for fb in initial:
+        if len(approved) >= FALLBACK_COUNT or _budget_exhausted():
             break
-        if not isinstance(e, dict) or not e.get("model"):
+        attempt(fb)
+    while len(approved) < FALLBACK_COUNT and not _budget_exhausted():
+        filled = {a.get("_fallback_profile") for a in approved}
+        vacant = [p for p in FALLBACK_PROFILES if p[0] not in filled] or list(FALLBACK_PROFILES)
+        pool = [m for m in _alive(models, dead_families)
+                if canonical_family(m["_family"]) not in tried]
+        wave = choose_fallbacks(pool, taken(),
+                                set(used_sources) | {a["_source"] for a in approved},
+                                profiles=vacant, prior=approved)
+        if not wave:
+            break
+        before = (len(tried), len(_ROUND_DEAD_SOURCES))
+        for fb in wave:
+            if len(approved) >= FALLBACK_COUNT or _budget_exhausted():
+                break
+            attempt(fb)
+        if (len(tried), len(_ROUND_DEAD_SOURCES)) == before:
+            break  # nenhum progresso possível (defensivo: cada leva consome família ou fonte)
+    return approved
+
+
+def legacy_ref_candidates(config: Dict[str, Any], models: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """B2: refs antigas do config (união de moa.reference_models e
+    moa.presets.default.reference_models, sem repetir rota) resolvidas no pool atual. Fora do
+    pool não há rota nem prova de free para sondar: excluídas (I13)."""
+    moa = config.get("moa") if isinstance(config.get("moa"), dict) else {}
+    presets = moa.get("presets") if isinstance(moa.get("presets"), dict) else {}
+    preset = presets.get("default") if isinstance(presets.get("default"), dict) else {}
+    out: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str]] = set()
+    for holder in (moa, preset):
+        refs = holder.get("reference_models")
+        for e in refs if isinstance(refs, list) else []:
+            if not isinstance(e, dict) or not e.get("model"):
+                continue
+            m = find_current(models, e.get("model"), e.get("provider"))
+            if m is None:
+                logging.warning("MoA: ref antiga %s excluída (fora do pool elegível atual — sem "
+                                "rota para probe).", e.get("model"))
+                continue
+            if _route_key(m) not in seen:
+                seen.add(_route_key(m))
+                out.append(m)
+    return out
+
+
+def select_moa_references(config: Dict[str, Any], models: List[Dict[str, Any]],
+                          main: Dict[str, Any], moa: Optional[Dict[str, Any]],
+                          fallbacks: List[Dict[str, Any]], dead_families: Set[str],
+                          skip_probe: bool) -> List[Dict[str, Any]]:
+    """V5.2.6 (B2/B4): reference models APROVADOS no probe. Novos candidatos (ranking, até 6
+    levas como antes) e, havendo vaga (D1), as refs antigas do config como candidatas
+    adicionais — sondadas uma vez (ou reaproveitadas do registro da rodada), preservadas se
+    aprovadas, excluídas se reprovadas. Nenhuma ref sem probe é devolvida (exceto
+    --skip-probe, que só existe em dry-run)."""
+    refs: List[Dict[str, Any]] = []
+    tried: Set[str] = set()
+    roles = [main] + ([moa] if moa else []) + list(fallbacks)
+    base_taken = _canon_families(r["_family"] for r in roles)
+    base_src = {main["_source"]} | ({moa["_source"]} if moa else set())
+
+    def taken() -> Set[str]:
+        return base_taken | _canon_families(r["_family"] for r in refs)
+
+    def attempt(m: Dict[str, Any], origin: str) -> None:
+        fam = canonical_family(m["_family"])
+        if fam in tried:
+            return
+        tried.add(fam)
+        why = _blocked_reason(m, taken(), dead_families)
+        if why:
+            logging.info("MOA_REF %s (%s) pulado sem probe (%s).", m["_model_id"], origin, why)
+            return
+        _LAST_PROBE.clear()
+        if skip_probe or probe_ok(m):
+            refs.append(m)
+            return
+        logging.warning("MOA_REF %s (%s) falhou no probe; excluído.", m["_model_id"], origin)
+        if _source_level_failure():
+            tried.discard(fam)
+        else:
+            dead_families.add(m["_family"])
+
+    for _ in range(6):
+        need = MOA_REFERENCE_COUNT - len(refs)
+        if need <= 0 or _budget_exhausted():
+            break
+        pool = [m for m in _alive(models, dead_families)
+                if canonical_family(m["_family"]) not in tried]
+        cands = choose_moa_references(
+            pool, taken(), base_src | {r["_source"] for r in refs}, count=need,
+            used_vendors={_vendor(main)} | ({_vendor(moa)} if moa else set())
+            | {_vendor(r) for r in refs},
+        )
+        if not cands:
+            break
+        for c in cands:
+            if len(refs) >= MOA_REFERENCE_COUNT or _budget_exhausted():
+                break
+            attempt(c, "nova")
+    for old in legacy_ref_candidates(config, models):
+        if len(refs) >= MOA_REFERENCE_COUNT:
+            break
+        if _budget_exhausted():
+            logging.warning("MoA: ref antiga %s não sondada (teto de probes) — excluída.",
+                            old["_model_id"])
             continue
+        attempt(old, "antiga")
+    return refs
+
+
+def _selector_entries(config: Dict[str, Any], include_refs: bool) -> List[Tuple[str, Dict[str, Any]]]:
+    """(papel, entrada) de TUDO que o seletor grava (I1/I4): config_roles + preset default
+    (aggregator e refs) + auxiliary.moa_aggregator/moa_reference."""
+    entries = [(r, e) for r, e in config_roles(config) if include_refs or not r.startswith("REF")]
+    moa = config.get("moa") if isinstance(config.get("moa"), dict) else {}
+    presets = moa.get("presets") if isinstance(moa.get("presets"), dict) else {}
+    preset = presets.get("default") if isinstance(presets.get("default"), dict) else {}
+    if isinstance(preset.get("aggregator"), dict) and preset["aggregator"].get("model"):
+        entries.append(("MOA(preset)", preset["aggregator"]))
+    if include_refs:
+        for i, r in enumerate(preset.get("reference_models") or [], 1):
+            if isinstance(r, dict) and r.get("model"):
+                entries.append((f"REF{i}(preset)", r))
+    aux = config.get("auxiliary") if isinstance(config.get("auxiliary"), dict) else {}
+    for k in ("moa_aggregator", "moa_reference"):
+        if isinstance(aux.get(k), dict) and aux[k].get("model"):
+            entries.append((f"auxiliary.{k}", aux[k]))
+    return entries
+
+
+def final_probe_gate(config: Dict[str, Any], models: List[Dict[str, Any]],
+                     skip_probe: bool) -> Optional[str]:
+    """V5.2.6 (I4) — última barreira sobre o config QUE SERIA GRAVADO: toda entrada escrita
+    pelo seletor precisa resolver para uma rota do pool APROVADA no probe desta rodada.
+    Com MOA_REFERENCE_COUNT=0 ("não mexe", D5) as refs ficam fora. Motivo ou None."""
+    if skip_probe:
+        return "--skip-probe: nada foi sondado"
+    if _ROUND_PROBES is None:
+        return "sem registro de probes da rodada"
+    for role, e in _selector_entries(config, include_refs=MOA_REFERENCE_COUNT > 0):
         m = find_current(models, e.get("model"), e.get("provider"))
         if m is None:
-            logging.warning("FALLBACK legado %s descartado: fora do pool elegível atual.", e.get("model"))
-            continue
-        if m["_family"] in rejected:
-            logging.warning("FALLBACK legado %s descartado: família reprovada nesta rodada.", e.get("model"))
-            continue
-        if m["_family"] in taken:
-            logging.warning("FALLBACK legado %s descartado: repete outro papel.", e.get("model"))
-            continue
-        legacy = dict(m, _legacy_untested=True)
-        kept.append(legacy)
-        taken.add(m["_family"])
-        _LEGACY_FALLBACKS.add(config_entry(m)["model"])
-        logging.warning("FALLBACK legado %s PRESERVADO sem probe nesta rodada (não reprovado).",
-                        m["_model_id"])
-    return kept
+            return f"{role} {e.get('model')}: fora do pool elegível desta rodada"
+        if _free_reason(m) == "unknown":
+            return f"{role} {e.get('model')}: fonte sem regra de free ({m.get('_source')})"
+        if not route_approved(m):
+            return f"{role} {e.get('model')}: não aprovado no probe nesta rodada"
+    return None
 
 
 def assert_role_exclusivity(config: Dict[str, Any], models: List[Dict[str, Any]]) -> None:
@@ -3070,9 +3223,7 @@ def assert_role_exclusivity(config: Dict[str, Any], models: List[Dict[str, Any]]
 
 
 def _role_summary(config: Dict[str, Any]) -> Dict[str, str]:
-    return {role: f"{e.get('model')} ({e.get('provider')})"
-            + (" [LEGADO NÃO TESTADO]" if role.startswith("FB") and e.get("model") in _LEGACY_FALLBACKS else "")
-            for role, e in config_roles(config)}
+    return {role: f"{e.get('model')} ({e.get('provider')})" for role, e in config_roles(config)}
 
 
 def print_dry_run_report(current: Dict[str, Any], proposed: Optional[Dict[str, Any]],
@@ -3087,9 +3238,6 @@ def print_dry_run_report(current: Dict[str, Any], proposed: Optional[Dict[str, A
             print(f"  ✗ {r['model']} ({r['source']}): {r['reason']}")
     else:
         print("Rejeitados no probe: nenhum")
-    if _LEGACY_FALLBACKS:
-        print("Fallbacks LEGADOS preservados sem probe nesta rodada (não reprovados): "
-              + ", ".join(sorted(_LEGACY_FALLBACKS)))
     if aborted:
         print(f"RESULTADO: rodada seria ABORTADA (exit {EXIT_SELECTION_ABORTED}) — {aborted}")
         print("config.yaml/state/histórico seriam preservados; gateway não seria reiniciado.")
@@ -3220,17 +3368,19 @@ def serialize_model(
 # =============================================================================
 
 def run(args: argparse.Namespace) -> int:
+    """Uma rodada de seleção. V5.2.6: todo o estado de rodada é zerado aqui (S1) e o
+    registro de probes só existe enquanto a rodada roda."""
+    begin_round()
+    try:
+        return _run_round(args)
+    finally:
+        end_round()
+
+
+def _run_round(args: argparse.Namespace) -> int:
     # R9 (V5.2.2): dry-run é read-only desde o primeiro I/O (inclusive o log).
     global READ_ONLY
     READ_ONLY = bool(args.dry_run)
-    _PROBE_REJECTIONS.clear()
-    _ROUND_REJECTED_FAMILIES.clear()
-    _LEGACY_FALLBACKS.clear()
-    global _MOA_REFS_WARNED
-    _MOA_REFS_WARNED = False
-    _SOURCE_FAILS.clear()
-    _ROUND_DEAD_SOURCES.clear()
-    _LAST_PROBE.clear()
     setup_logging(args.verbose)
     load_dotenv(ENV_FILE)
 
@@ -3490,8 +3640,10 @@ def run(args: argparse.Namespace) -> int:
         attempt = 0
         for _ in range(PROBE_MAX_ATTEMPTS * 4):  # teto de segurança (não-free não gasta tentativa)
             _LAST_PROBE.clear()
-            if final_main.get("_source") not in _ROUND_DEAD_SOURCES and probe_ok(final_main):
+            if probe_ok(final_main):
                 approved_main = final_main
+                break
+            if _budget_exhausted():
                 break
             if _counts_as_attempt():
                 attempt += 1
@@ -3500,9 +3652,10 @@ def run(args: argparse.Namespace) -> int:
                     final_main["_model_id"], attempt, PROBE_MAX_ATTEMPTS,
                 )
             else:
-                logging.warning("MAIN %s não é free — descartado sem gastar tentativa.",
-                                final_main["_model_id"])
-            dead_families.add(final_main["_family"])
+                logging.warning("MAIN %s descartado sem gastar tentativa (%s).",
+                                final_main["_model_id"], _LAST_PROBE.get("reason"))
+            if not _source_level_failure():
+                dead_families.add(final_main["_family"])
             if attempt >= PROBE_MAX_ATTEMPTS:
                 break
             cand = choose_main(_alive(models, dead_families))
@@ -3525,23 +3678,32 @@ def run(args: argparse.Namespace) -> int:
         for _ in range(PROBE_MAX_ATTEMPTS * 4):  # teto de segurança (não-free não gasta tentativa)
             if not final_moa:
                 break
+            # B6 (V5.2.6): conflito com o MAIN, família morta ou fonte desligada não são
+            # reprovação do MOA: re-seleciona SEM probe, sem gastar tentativa e sem marcar
+            # a família de outro papel como morta.
+            why = _blocked_reason(final_moa, _canon_families(used), dead_families)
+            if why:
+                logging.info("MOA %s descartado sem probe (%s); re-selecionando.",
+                             final_moa["_model_id"], why)
+                final_moa = choose_moa(_alive(models, dead_families), used, used_src)
+                continue
             _LAST_PROBE.clear()
-            if (final_moa["_family"] not in used
-                    and final_moa["_family"] not in dead_families
-                    and final_moa.get("_source") not in _ROUND_DEAD_SOURCES
-                    and probe_ok(final_moa)):
+            if probe_ok(final_moa):
                 approved_moa = final_moa
+                break
+            if _budget_exhausted():
                 break
             if _counts_as_attempt():
                 attempt += 1
                 logging.warning(
-                    "MOA %s reprovado no probe/conflito (tentativa %d/%d).",
+                    "MOA %s reprovado no probe (tentativa %d/%d).",
                     final_moa["_model_id"], attempt, PROBE_MAX_ATTEMPTS,
                 )
             else:
-                logging.warning("MOA %s não é free — descartado sem gastar tentativa.",
-                                final_moa["_model_id"])
-            dead_families.add(final_moa["_family"])
+                logging.warning("MOA %s descartado sem gastar tentativa (%s).",
+                                final_moa["_model_id"], _LAST_PROBE.get("reason"))
+            if not _source_level_failure():
+                dead_families.add(final_moa["_family"])
             if attempt >= PROBE_MAX_ATTEMPTS:
                 break
             final_moa = choose_moa(
@@ -3555,124 +3717,59 @@ def run(args: argparse.Namespace) -> int:
             )
         final_moa = approved_moa
 
-        # Recompõe famílias/fontes usadas e revalida os fallbacks um a um.
+        # Recompõe famílias/fontes usadas e valida os fallbacks (B5/B9: busca progressiva,
+        # só aprovados no probe; legados elegíveis concorrem como candidatos).
         final_used_families = {final_main["_family"]}
         final_used_sources = {final_main["_source"]}
         if final_moa:
             final_used_families.add(final_moa["_family"])
             final_used_sources.add(final_moa["_source"])
 
-        validated_fallbacks: List[Dict[str, Any]] = []
-        for fb in final_fallbacks:
-            if fb["_family"] in dead_families or fb.get("_source") in _ROUND_DEAD_SOURCES:
-                continue
-            # pula colisão com MAIN/MOA (re-seleção pode ter puxado uma família
-            # que já está num fallback existente).
-            if fb["_family"] in final_used_families:
-                continue
-            if probe_ok(fb):
-                validated_fallbacks.append(fb)
-                final_used_families.add(fb["_family"])
-            else:
-                logging.warning(
-                    "FALLBACK %s falhou no probe; descartado.",
-                    fb["_model_id"],
-                )
-                dead_families.add(fb["_family"])
-
-        # Se perdeu fallbacks, tenta completar com novos candidatos vivos.
-        if len(validated_fallbacks) < FALLBACK_COUNT:
-            used_fam = set(final_used_families) | {
-                f["_family"] for f in validated_fallbacks
-            }
-            used_src = set(final_used_sources) | {
-                f["_source"] for f in validated_fallbacks
-            }
-            extra = choose_fallbacks(
-                _alive(models, dead_families),
-                used_fam,
-                used_src,
-            )
-            for fb in extra:
-                if len(validated_fallbacks) >= FALLBACK_COUNT:
-                    break
-                if fb["_family"] in used_fam or fb.get("_source") in _ROUND_DEAD_SOURCES:
-                    continue
-                if probe_ok(fb):
-                    validated_fallbacks.append(fb)
-                    used_fam.add(fb["_family"])
-
-        final_fallbacks = validated_fallbacks
+        final_fallbacks = select_fallbacks(
+            final_fallbacks, models, final_used_families, final_used_sources, dead_families,
+        )
 
         # V5.2.3 (R1): zero fallbacks aprovados => aborta. Nunca troca a camada de fallback
         # existente por uma lista vazia (antes do backup e de qualquer gravação/restart).
         if FALLBACK_COUNT > 0 and not final_fallbacks:
             raise SelectionAborted(
-                f"nenhum fallback aprovado no probe ({len(_ROUND_REJECTED_FAMILIES)} família(s) "
-                f"reprovada(s) na rodada); configuração anterior preservada."
+                f"nenhum fallback aprovado no probe após esgotar os candidatos viáveis "
+                f"({len(_ROUND_REJECTED_FAMILIES)} família(s) reprovada(s) na rodada); "
+                f"configuração anterior preservada."
             )
-        # Vagas restantes: fallbacks legados não testados e não reprovados (regra aprovada).
         if len(final_fallbacks) < FALLBACK_COUNT:
-            taken = set(final_used_families) | {f["_family"] for f in final_fallbacks}
-            final_fallbacks = final_fallbacks + preserve_legacy_fallbacks(
-                config, models, taken, set(_ROUND_REJECTED_FAMILIES),
-                FALLBACK_COUNT - len(final_fallbacks),
+            logging.warning(
+                "Fallbacks: %d/%d aprovados no probe — candidatos viáveis esgotados%s; "
+                "nenhum fallback sem probe é gravado.",
+                len(final_fallbacks), FALLBACK_COUNT,
+                " (teto de probes da rodada)" if _budget_exhausted() else "",
             )
-            logging.info("Fallbacks: %d aprovado(s) no probe + %d legado(s) não testado(s) (de %d).",
-                         len(validated_fallbacks), len(final_fallbacks) - len(validated_fallbacks),
-                         FALLBACK_COUNT)
 
     # -------------------------------------------------------------------------
     # MOA REFERENCE MODELS — v4 é o único escritor (substitui update_models.py).
     # V5.2.2 (R3): famílias distintas de MAIN, aggregator E fallbacks — nenhum papel
-    # repete outro. Pool insuficiente => menos refs (nunca duplicata).
+    # repete outro. V5.2.6 (B2): só refs APROVADAS no probe (novas e antigas revalidadas);
+    # a lista gravada substitui a anterior (vazia = agregador sem referências).
     # -------------------------------------------------------------------------
     final_moa_refs: List[Dict[str, Any]] = []
     if MOA_REFERENCE_COUNT > 0:
-        ref_dead: Set[str] = set(dead_families)
-        ref_used_fam = {final_main["_family"]} | {f["_family"] for f in final_fallbacks}
-        ref_used_src = {final_main["_source"]}
-        if final_moa:
-            ref_used_fam.add(final_moa["_family"])
-            ref_used_src.add(final_moa["_source"])
-        for _ in range(6):
-            need = MOA_REFERENCE_COUNT - len(final_moa_refs)
-            if need <= 0:
-                break
-            pool = _alive(models, ref_dead)
-            cands = choose_moa_references(
-                pool,
-                ref_used_fam | {r["_family"] for r in final_moa_refs},
-                ref_used_src | {r["_source"] for r in final_moa_refs},
-                count=need,
-                used_vendors={_vendor(final_main)}
-                | ({_vendor(final_moa)} if final_moa else set())
-                | {_vendor(r) for r in final_moa_refs},
-            )
-            if not cands:
-                break
-            for ref in cands:
-                if args.skip_probe or probe_ok(ref):
-                    final_moa_refs.append(ref)
-                else:
-                    logging.warning(
-                        "MOA_REF %s falhou no probe; re-selecionando.",
-                        ref["_model_id"],
-                    )
-                    ref_dead.add(ref["_family"])
-                    _ROUND_REJECTED_FAMILIES.add(ref["_family"])
+        final_moa_refs = select_moa_references(
+            config, models, final_main, final_moa, final_fallbacks, dead_families,
+            args.skip_probe,
+        )
         if len(final_moa_refs) < MOA_REFERENCE_COUNT:
-            logging.warning(
-                "MoA: só %d/%d reference models válidos e exclusivos "
-                "(pool: %d famílias livres após MAIN/MOA/fallbacks).",
-                len(final_moa_refs), MOA_REFERENCE_COUNT,
-                len({m["_family"] for m in models} - ref_used_fam - ref_dead),
+            logging.info(
+                "MoA: %d/%d reference models aprovados (pool: %d famílias livres após "
+                "MAIN/MOA/fallbacks).", len(final_moa_refs), MOA_REFERENCE_COUNT,
+                len(_canon_families(m["_family"] for m in _alive(models, dead_families))
+                    - _canon_families(r["_family"] for r in [final_main, final_moa, *final_fallbacks, *final_moa_refs] if r)),
             )
         for i, ref in enumerate(final_moa_refs, 1):
             logging.info(
                 "MOA_REF%d: %s (%s) score=%.1f",
                 i, ref["_model_id"], ref["_source"], score_role(ref, "moa"),
             )
+        warn_empty_moa_references(len(final_moa_refs))  # B3: só refs aprovadas contam
 
     validate_final_selection(
         final_main,
@@ -3706,17 +3803,16 @@ def run(args: argparse.Namespace) -> int:
         final_main,
         final_moa,
         final_fallbacks,
-        final_moa_refs,
+        final_moa_refs if MOA_REFERENCE_COUNT > 0 else None,  # D5: 0 = não mexe nas refs
     )
-    if not final_moa_refs:
-        # apply_config preserva as refs antigas: R3 remove as que repetem outro papel.
-        kept = filter_preserved_refs(new_config, models, set(_ROUND_REJECTED_FAMILIES))
-        logging.warning("MoA: nenhuma ref nova; %d ref(s) preservada(s) exclusiva(s).", kept)
-        warn_empty_moa_references(kept)
-    else:
-        warn_empty_moa_references(len(final_moa_refs))
     # R3: invariante sobre o que SERIA gravado (MAIN/MOA/REF/FB).
     assert_role_exclusivity(new_config, models)
+    # I4 (V5.2.6): nada não sondado nesta rodada chega ao arquivo — verificado no config final.
+    gate_reason = final_probe_gate(new_config, models, args.skip_probe)
+    if gate_reason and not args.dry_run:
+        raise AuditBlocked(f"gate final: {gate_reason}")
+    if gate_reason:
+        logging.warning("GATE FINAL: %s — numa execução real seria BLOQUEADO.", gate_reason)
 
     # Validação YAML antes de qualquer alteração.
     yaml.safe_dump(
@@ -4000,26 +4096,88 @@ def free_gate(skip_probe: bool, *models: Optional[Dict[str, Any]]) -> Optional[s
 
 # V5.2.2 (R9): reprovações desta rodada (modelo, fonte, motivo) para o relatório.
 _PROBE_REJECTIONS: List[Dict[str, Any]] = []
-# V5.2.3 (R1): famílias reprovadas em QUALQUER probe desta rodada (429, 402, 5xx, timeout,
-# conexão, 200 inválido, exceção, sem credencial...). Nunca são preservadas como legado.
+# V5.2.3 (R1): famílias (canônicas) reprovadas em QUALQUER probe desta rodada (429, 402, 5xx,
+# timeout, conexão, 200 inválido, exceção...). V5.2.6 (B4): nenhum papel volta a usá-las.
 _ROUND_REJECTED_FAMILIES: Set[str] = set()
-# V5.2.3 (R1): modelos (nome no config) de fallbacks legados preservados SEM probe nesta rodada.
-_LEGACY_FALLBACKS: Set[str] = set()
 # V5.2.5: disjuntor por fonte (ver SOURCE_FAIL_LIMIT) e resultado do último probe.
 _SOURCE_FAILS: Dict[str, int] = {}
 _ROUND_DEAD_SOURCES: Set[str] = set()
 _LAST_PROBE: Dict[str, Any] = {}
+# V5.2.6: registro único dos probes da rodada por ROTA (fonte, model_id). Só existe durante
+# run() (None fora dela). Dentro da rodada cada rota é sondada uma única vez; uma 2ª consulta
+# devolve o resultado registrado sem rede e sem tocar disjuntor, confiabilidade ou relatório
+# (B10). É também a prova usada pelo gate final antes de gravar (I4).
+_ROUND_PROBES: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None
+# V5.2.6 (D3): teto de chamadas HTTP de probe por rodada (replays não contam).
+PROBE_ROUND_BUDGET = int(os.environ.get("HERMES_PROBE_BUDGET", "40"))
+_ROUND_COUNTERS: Dict[str, int] = {"http_probes": 0}
+
+
+def begin_round() -> None:
+    """Zera TODO o estado de rodada e abre o registro de probes (S1: inclusive
+    _PROBE_PASSED e _PROBE_CACHE, que antes sobreviviam entre rodadas)."""
+    global _ROUND_PROBES, _MOA_REFS_WARNED
+    _PROBE_REJECTIONS.clear()
+    _ROUND_REJECTED_FAMILIES.clear()
+    _SOURCE_FAILS.clear()
+    _ROUND_DEAD_SOURCES.clear()
+    _LAST_PROBE.clear()
+    _PROBE_PASSED.clear()
+    _PROBE_CACHE.clear()
+    _ROUND_COUNTERS["http_probes"] = 0
+    _MOA_REFS_WARNED = False
+    _ROUND_PROBES = {}
+
+
+def end_round() -> None:
+    """Fecha o registro de probes (fora de run() cada probe_ok volta a sondar)."""
+    global _ROUND_PROBES
+    _ROUND_PROBES = None
+
+
+def _route_key(model: Dict[str, Any]) -> Tuple[str, str]:
+    return (str(model.get("_source") or ""), str(model.get("_model_id") or ""))
+
+
+def _canon_families(families: Any) -> Set[str]:
+    return {canonical_family(f) for f in families}
+
+
+def family_rejected(family: Any) -> bool:
+    """B4: a família (comparação canônica) foi reprovada em algum probe desta rodada."""
+    return canonical_family(family) in _canon_families(_ROUND_REJECTED_FAMILIES)
+
+
+def route_approved(model: Dict[str, Any]) -> bool:
+    """A rota foi APROVADA num probe desta rodada (registro da rodada)."""
+    res = (_ROUND_PROBES or {}).get(_route_key(model))
+    return bool(res and res.get("ok"))
+
+
+def _kill_source(source: Optional[str], why: str) -> None:
+    if source and source not in _ROUND_DEAD_SOURCES:
+        _ROUND_DEAD_SOURCES.add(source)
+        logging.warning("Fonte %s desligada nesta rodada (%s) — seguindo com outros provedores.",
+                        source, why)
 
 
 def _alive(models: List[Dict[str, Any]], dead_families: Set[str]) -> List[Dict[str, Any]]:
-    """Candidatos para re-seleção: fora das famílias reprovadas e das fontes desligadas."""
+    """Candidatos para re-seleção: fora das famílias mortas/reprovadas na rodada (B4: toda
+    re-seleção passa aqui; comparação canônica) e das fontes desligadas."""
+    dead = _canon_families(dead_families) | _canon_families(_ROUND_REJECTED_FAMILIES)
     return [m for m in models
-            if m["_family"] not in dead_families and m.get("_source") not in _ROUND_DEAD_SOURCES]
+            if canonical_family(m["_family"]) not in dead
+            and m.get("_source") not in _ROUND_DEAD_SOURCES]
+
+
+# Reprovações que NÃO são do modelo: não gastam tentativa do papel.
+_NOT_MODEL_FAULT = ("not_free", "no_credential", "account_quota", "source_dead", "budget_exhausted")
 
 
 def _counts_as_attempt() -> bool:
-    """Reprovação por 'não é free' não gasta tentativa do papel."""
-    return not _LAST_PROBE.get("not_free")
+    """Só reprovação do MODELO gasta tentativa do papel. Não gastam: 'não é free', fonte sem
+    credencial, cota da conta (Cloudflare 4006), fonte desligada e teto de probes atingido."""
+    return not any(_LAST_PROBE.get(k) for k in _NOT_MODEL_FAULT)
 
 
 def _short(value: Any, n: int = 120) -> str:
@@ -4128,14 +4286,15 @@ def warmup_model(
     }
 
     if not key:
-        result.update(ok=False, reason="sem credencial")
+        result.update(ok=False, reason="sem credencial", no_credential=True)
         logging.warning("Warm-up %s (%s): sem credencial.", label, entry["model"])
         return result
 
     if model["_source"] == "openai-codex":
         # Responses API + cota mensal minúscula: não gasta requisição de chat.
         # A cota foi conferida no /wham/usage durante a coleta do catálogo.
-        result.update(ok=True, http_status=200, latency_ms=None, reason="cota ok via /wham/usage")
+        result.update(ok=True, http_status=200, latency_ms=None, no_http=True,
+                      reason="cota ok via /wham/usage")
         logging.info("%s (%s): sem ping — cota conferida via /wham/usage (%s%% usada).",
                      label, entry["model"], _CODEX_STATUS.get("used_percent"))
         return result
@@ -4200,6 +4359,7 @@ def warmup_model(
                 http_status=status,
                 latency_ms=round((time.monotonic() - start) * 1000),
                 quota_exhausted=True,
+                account_quota=True,  # V5.2.6 (B8): cota da CONTA -> desliga a fonte na rodada
                 reason="cloudflare: cota diária de neurons esgotada (code 4006)",
             )
             logging.warning(
@@ -4279,12 +4439,13 @@ def run_warmups(
     results: List[Dict[str, Any]] = []
     for label, m in [("MAIN", main), ("MOA", moa)]:
         r = warmup_model(label, m)
-        if m and not r.get("quota_exhausted"):
+        # D4/I2: resultado reaproveitado do probe (cache Google) já foi contabilizado.
+        if m and not r.get("quota_exhausted") and not r.get("cached"):
             record_reliability(_REL, m, ok=bool(r.get("ok")), latency_ms=r.get("latency_ms"))
         results.append(r)
     for i, fb in enumerate(fallbacks, start=1):
         r = warmup_model(f"FALLBACK {i}", fb)
-        if not r.get("quota_exhausted"):
+        if not r.get("quota_exhausted") and not r.get("cached"):
             record_reliability(_REL, fb, ok=bool(r.get("ok")), latency_ms=r.get("latency_ms"))
         results.append(r)
     return results
@@ -4295,8 +4456,33 @@ def probe_ok(model: Optional[Dict[str, Any]]) -> bool:
     mais considerado ok de seleção: após os branches de cota (CF 4006, Google
     limit:0), qualquer outro 429 é capacidade upstream/rate-limit real e conta
     como FALHA (ok=False) → penaliza/quarentena via record_reliability. Só o
-    429 classificado como quota_exhausted não acumula falha."""
+    429 classificado como quota_exhausted não acumula falha.
+
+    V5.2.6: dentro de run() cada rota é sondada UMA vez (registro da rodada); só uma
+    resposta HTTP nova altera contadores (disjuntor, confiabilidade, relatório) — B10.
+    Fonte sem credencial (D6) e cota da CONTA Cloudflare 4006 (B8) desligam a fonte na
+    rodada sem reprovar a família (não é defeito do modelo)."""
     if not model:
+        return False
+    key = _route_key(model)
+    if _ROUND_PROBES is not None and key in _ROUND_PROBES:
+        prior = _ROUND_PROBES[key]
+        _LAST_PROBE.clear()
+        _LAST_PROBE.update(prior, replayed=True)
+        logging.info("Probe %s (%s): já sondado nesta rodada (%s) — sem nova chamada.",
+                     model.get("_model_id"), model.get("_source"), "OK" if prior.get("ok") else "reprovado")
+        return bool(prior.get("ok"))
+    src = model.get("_source")
+    if src in _ROUND_DEAD_SOURCES:
+        _LAST_PROBE.clear()
+        _LAST_PROBE.update(ok=False, source_dead=True, reason=f"fonte {src} desligada nesta rodada")
+        return False
+    if _ROUND_PROBES is not None and _ROUND_COUNTERS["http_probes"] >= PROBE_ROUND_BUDGET:
+        _LAST_PROBE.clear()
+        _LAST_PROBE.update(ok=False, budget_exhausted=True,
+                           reason=f"teto de {PROBE_ROUND_BUDGET} probes da rodada atingido")
+        logging.warning("Probe %s não feito: teto de %d probes da rodada atingido.",
+                        model.get("_model_id"), PROBE_ROUND_BUDGET)
         return False
     # Google: thinking model + free tier pode passar de 15s.
     try:
@@ -4304,26 +4490,36 @@ def probe_ok(model: Optional[Dict[str, Any]]) -> bool:
     except Exception as exc:  # R1 (V5.2.2): exceção inesperada = reprovação (fail-closed)
         logging.warning("Probe %s: exceção %s — reprovado.", model.get("_model_id"), type(exc).__name__)
         res = {"ok": False, "reason": f"exceção no probe: {type(exc).__name__}"}
+    # Resposta HTTP nova? (replay do cache Google, sem credencial e Codex não chamam a rede)
+    real = not (res.get("cached") or res.get("no_credential") or res.get("no_http"))
+    if _ROUND_PROBES is not None:
+        if real:
+            _ROUND_COUNTERS["http_probes"] += 1
+        _ROUND_PROBES[key] = dict(res)
     ok = bool(res.get("ok"))
     _LAST_PROBE.clear()
     _LAST_PROBE.update(res)
-    src = model.get("_source")
-    if not ok and not res.get("not_free") and src in BREAKER_SOURCES and src not in _ROUND_DEAD_SOURCES:
+    if res.get("no_credential"):
+        _kill_source(src, "sem credencial")
+    elif res.get("account_quota"):
+        _kill_source(src, "cota diária da CONTA esgotada — Cloudflare code 4006")
+    elif (not ok and real and not res.get("not_free") and src in BREAKER_SOURCES
+          and src not in _ROUND_DEAD_SOURCES):
         _SOURCE_FAILS[src] = _SOURCE_FAILS.get(src, 0) + 1
         if _SOURCE_FAILS[src] >= SOURCE_FAIL_LIMIT:
-            _ROUND_DEAD_SOURCES.add(src)
-            logging.warning("Fonte %s desligada nesta rodada (%d falhas reais no probe) — "
-                            "seguindo com outros provedores.", src, _SOURCE_FAILS[src])
+            _kill_source(src, f"{_SOURCE_FAILS[src]} falhas reais no probe")
     if not ok:
-        _ROUND_REJECTED_FAMILIES.add(model["_family"])
-        _PROBE_REJECTIONS.append({
-            "model": model.get("_model_id"), "source": model.get("_source"),
-            "reason": res.get("reason") or f"HTTP {res.get('http_status')}",
-        })
+        if not (res.get("no_credential") or res.get("account_quota")):
+            _ROUND_REJECTED_FAMILIES.add(canonical_family(model["_family"]))
+        if real or res.get("no_credential"):
+            _PROBE_REJECTIONS.append({
+                "model": model.get("_model_id"), "source": model.get("_source"),
+                "reason": res.get("reason") or f"HTTP {res.get('http_status')}",
+            })
     else:
         _PROBE_PASSED.add(model["_model_id"])
-    # Cota diária gasta não é falha do modelo: não acumula rumo à quarentena.
-    if not res.get("quota_exhausted"):
+    # Cota diária gasta não é falha do modelo: não acumula rumo à quarentena. Replay também não.
+    if real and not res.get("quota_exhausted"):
         record_reliability(_REL, model, ok=ok, latency_ms=res.get("latency_ms"))
     return ok
 
@@ -4532,28 +4728,32 @@ def _v51_choose_fallbacks(
     models: List[Dict[str, Any]],
     used_families: Set[str],
     used_sources: Set[str],
+    profiles: Optional[List[Tuple[str, str, str]]] = None,
+    prior: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
+    # V5.2.6: mesma interface da infraestrutura (perfis vagos + fallbacks já aprovados).
     selected: List[Dict[str, Any]] = []
+    prior = list(prior or [])
     families = set(used_families)
     sources = set(used_sources)
-    for profile_name, label, role in FALLBACK_PROFILES:
+    for profile_name, label, role in (FALLBACK_PROFILES if profiles is None else profiles):
         candidates = _v51_family_candidates(models, role, families, sources)
         if not candidates:
             logging.warning("Não foi encontrado fallback para perfil %s.", profile_name)
             continue
         ranked = sorted(
             candidates,
-            key=lambda model: _v51_fallback_score(model, role, selected, sources),
+            key=lambda model: _v51_fallback_score(model, role, prior + selected, sources),
             reverse=True,
         )
         chosen = ranked[0]
         chosen["_fallback_profile"] = profile_name
         chosen["_fallback_label"] = label
-        chosen["_fallback_score"] = _v51_fallback_score(chosen, role, selected, sources)
+        chosen["_fallback_score"] = _v51_fallback_score(chosen, role, prior + selected, sources)
         selected.append(chosen)
         families.add(chosen["_family"])
         sources.add(chosen["_source"])
-        if len(selected) >= FALLBACK_COUNT:
+        if len(prior) + len(selected) >= FALLBACK_COUNT:
             break
     return selected
 
@@ -4664,7 +4864,7 @@ else:
     # score_role, choose_main, choose_moa, choose_moa_references, choose_fallbacks e
     # fallback_score: implementações da infraestrutura, que chamam as globais acima.
 
-SELECTOR_VERSION = "5.2.5"
+SELECTOR_VERSION = "5.2.6"
 
 
 def main() -> int:
