@@ -302,34 +302,34 @@ SOURCE_BONUS = {
 #
 
 DEFAULT_NVIDIA_FREE_MODELS = {
-    "deepseek-ai/deepseek-v4.1-flash",
-    "deepseek/deepseek-v4.1-flash",
-
-    "z-ai/glm-5-3",
-    "z-ai/glm-5-3-flash",
-
-    "moonshotai/kimi-k3",
-
-    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    # V5.2.10 (19/12/2026): refeita a partir do catálogo oficial — cards com badge
+    # "Free Endpoint", modalidade chat e ID resolvido no /models (forma da API, com ponto).
+    # Comparação via _nv_id_key(): "-", "_" e "." equivalem, então slug do site também casa.
+    # A seed NÃO concede gratuidade (isso é badge + probe); ela só protege um modelo
+    # conhecido de sair do pool por um timeout/5xx transiente no discovery.
+    "minimaxai/minimax-m3.1-flash",
+    "moonshotai/kimi-k3.1-pro",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
     "nvidia/nemotron-3-ultra-550b-a55b",
-    "nvidia/nemotron-3-super-120b-a12b",
-
-    "meta/muse-glimmer-30b",
-    "meta/llama-3.2-11b-vision-instruct",
-
-    "google/diffusiongemma-26b-a4b-it",
-    "google/gemma-4-31b-it",
-
-    "openai/gpt-oss-20b",
-
-    "mistralai/mistral-nemotron",
-
+    "nvidia/nemotron-3.5-bolt-e4b",
+    "nvidia/nemotron-3.5-decision-8b",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "perplexity-ai/pplx-decider-v1.3",
     "poolside/laguna-xs-2.1",
-
-    "nvidia/ising-calibration-1.5-31b",
-    "nvidia/riva-translate-4b-instruct-v2",
-    "nvidia/nemotron-voicechat",
+    "stepfun-ai/step-5-preview",
+    "thinkingmachines/inkling-2-mini",
+    "thinkingmachines/inkling-2-small",
+    "z-ai/glm-5.3-flash",
 }
+
+
+def _nv_id_key(value: Any) -> str:
+    """V5.2.10: chave de comparação de IDs NVIDIA com a seed/allowlist rígida. O site usa
+    "glm-5-3-flash"/"kimi-k3_1-pro" e a API "glm-5.3-flash"/"kimi-k3.1-pro"; normalize()
+    já troca "_" por "-", aqui o "." também vira "-". Uso restrito à seed: a família
+    (canonical_family) continua com ponto."""
+    return re.sub(r"[-_.]+", "-", normalize(value))
 
 
 # =============================================================================
@@ -1390,7 +1390,7 @@ def nvidia_discover_free(raw_models: List[Dict[str, Any]], key: str) -> Set[str]
     except (OSError, ValueError):
         cache = {}
 
-    seed = {normalize(x) for x in DEFAULT_NVIDIA_FREE_MODELS}
+    seed = {_nv_id_key(x) for x in DEFAULT_NVIDIA_FREE_MODELS}
     now = time.time()
 
     ids = sorted({
@@ -1432,7 +1432,7 @@ def nvidia_discover_free(raw_models: List[Dict[str, Any]], key: str) -> Set[str]
             free.add(norm)
         elif st not in _NVIDIA_PERMANENT:
             recent_ok = now - float(e.get("last_ok") or 0) < NVIDIA_PROBE_GRACE_S
-            if recent_ok or norm in seed:
+            if recent_ok or _nv_id_key(mid) in seed:
                 free.add(norm)
                 transient_kept.append(mid)
 
@@ -1443,7 +1443,7 @@ def nvidia_discover_free(raw_models: List[Dict[str, Any]], key: str) -> Set[str]
     except OSError:
         pass
 
-    new_vs_seed = sorted(m for m in ids if normalize(m) in free and normalize(m) not in seed)
+    new_vs_seed = sorted(m for m in ids if normalize(m) in free and _nv_id_key(m) not in seed)
     logging.info(
         "NVIDIA discovery: %d IDs no /models, %d sondados agora, %d free "
         "(%d transientes mantidos); fora da seed: %s",
@@ -1633,16 +1633,17 @@ def fetch_nvidia() -> List[Dict[str, Any]]:
                 len(allowed_by_probe), len(allowed_by_badge), len(allowlist),
             )
     else:
-        allowlist = configured_allowlist or {
-            normalize(x)
-            for x in DEFAULT_NVIDIA_FREE_MODELS
+        # V5.2.10: modo rígido compara por _nv_id_key (slug do site casa com ID da API).
+        allowlist = {
+            _nv_id_key(x)
+            for x in (configured_allowlist or DEFAULT_NVIDIA_FREE_MODELS)
         }
 
     result = []
 
     for raw in raw_models:
         mid = model_id(raw)
-        normalized = normalize(mid)
+        normalized = normalize(mid) if discovery else _nv_id_key(mid)
 
         # A API /models não informa preço: o gate é o probe (discovery)
         # ou a allowlist (modo rígido).

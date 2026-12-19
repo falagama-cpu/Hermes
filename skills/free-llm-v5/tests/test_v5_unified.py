@@ -1550,5 +1550,61 @@ class T17V5210CanonicalFamily(Base):
             self.sel.end_round()
 
 
+class T18V5210NvidiaSeed(Base):
+    """V5.2.10 fase 4: a seed NVIDIA guardava slugs do SITE ("z-ai/glm-5-3-flash",
+    "kimi-k3_1-pro") e a API devolve IDs com ponto ("z-ai/glm-5.3-flash"); normalize() não
+    converte "." e o casamento falhava. Efeito real: z-ai/glm-5.3-flash (badge Free Endpoint)
+    saiu do pool após UM timeout, sem a proteção de transiente que a seed deveria dar."""
+
+    def test_seed_key_ignores_separators(self):
+        k = self.sel._nv_id_key
+        self.assertEqual(k("z-ai/glm-5-3-flash"), k("z-ai/glm-5.3-flash"))
+        self.assertEqual(k("moonshotai/kimi-k3_1-pro"), k("moonshotai/kimi-k3.1-pro"))
+        self.assertEqual(k("perplexity-ai/pplx-decider-v1-3"), k("perplexity-ai/pplx-decider-v1.3"))
+        self.assertNotEqual(k("z-ai/glm-5.3"), k("z-ai/glm-5.3-flash"))
+
+    def discover(self, mid, status, seed):
+        from unittest import mock
+        with mock.patch.object(self.sel, "DEFAULT_NVIDIA_FREE_MODELS", set(seed)), \
+             mock.patch.object(self.sel, "_nvidia_probe_one", return_value=status):
+            if self.sel.NVIDIA_PROBE_FILE.exists():
+                self.sel.NVIDIA_PROBE_FILE.unlink()
+            return self.sel.nvidia_discover_free([{"id": mid}], "k")
+
+    def test_transient_seed_member_kept_with_site_slug(self):
+        free = self.discover("z-ai/glm-5.3-flash", 0, {"z-ai/glm-5-3-flash"})
+        self.assertIn(self.sel.normalize("z-ai/glm-5.3-flash"), free)
+
+    def test_transient_non_seed_dropped(self):
+        free = self.discover("z-ai/glm-5.3-flash", 0, {"z-ai/glm-5.3"})
+        self.assertEqual(free, set())
+
+    def test_permanent_404_dropped_even_in_seed(self):
+        free = self.discover("z-ai/glm-5.3-flash", 404, {"z-ai/glm-5.3-flash"})
+        self.assertEqual(free, set())
+
+    def test_rigid_mode_matches_dotted_api_id(self):
+        import os
+        from unittest import mock
+        raw = [{"id": "z-ai/glm-5.3-flash"}, {"id": "acme/unknown-1"}]
+        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "k", "HERMES_NVIDIA_DISCOVERY": "0"}), \
+             mock.patch.object(self.sel, "DEFAULT_NVIDIA_FREE_MODELS", {"z-ai/glm-5-3-flash"}), \
+             mock.patch.object(self.sel, "http_json", return_value={"data": raw}):
+            ids = [m["_model_id"] for m in self.sel.fetch_nvidia()]
+        self.assertEqual(ids, ["z-ai/glm-5.3-flash"])
+
+    def test_seed_uses_api_ids(self):
+        """Seed atualizada (19/12/2026): cards com badge Free Endpoint, modalidade chat e ID
+        resolvido no /models. Forma da API (com ponto), sem slugs do site."""
+        seed = self.sel.DEFAULT_NVIDIA_FREE_MODELS
+        self.assertIn("z-ai/glm-5.3-flash", seed)
+        self.assertIn("poolside/laguna-xs-2.1", seed)
+        for gone in ("meta/muse-glimmer-30b", "deepseek-ai/deepseek-v4.1-flash", "z-ai/glm-5-3"):
+            self.assertNotIn(gone, seed)
+        for mid in seed:
+            self.assertRegex(mid, r"^[a-z0-9-]+/[a-z0-9.-]+$")
+            self.assertNotIn("_", mid)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
