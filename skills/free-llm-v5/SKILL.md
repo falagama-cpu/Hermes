@@ -240,7 +240,7 @@ grep -n "def validate_chat_completion\|def select_moa_references\|def select_fal
 
 Fluxo de patch (o usuário exige uma fase por vez, com OK entre fases):
 
-1. Edite no clone git `/home/fabio/Hermes/skills/free-llm-v5` numa branch própria (a cópia da
+1. Edite no clone git do repositório (`skills/free-llm-v5/`) numa branch própria (a cópia da
    skill no perfil não tem `.git`). Confira antes que o sha do repo = sha das cópias instaladas.
 2. TDD: escreva a classe de teste `T<N>V<versão><Tema>` no fim de `tests/test_v5_unified.py`,
    rode só ela (`HERMES_HOME=$TMPDIR/x python3 -m unittest tests.test_v5_unified.<Classe>`) e
@@ -298,7 +298,7 @@ citava testes e um flag `_preserved` que não existiam em nenhum commit. Estado 
 - **B4 — defeito real:** família reprovada voltava como ref do MoA. Corrigido na V5.2.6.
 - `SELECTOR_VERSION` ficou `"5.2.3"` nos commits "V5.2.4"; identifique cópias pelo sha256.
 
-## Correções V5.2.10 (seletor `75facdcfd92b6303…`, banner `5.2.10`; branch `fix/free-llm-v5.2.10` no repo `/home/fabio/Hermes`, uma fase por commit)
+## Correções V5.2.10 (seletor `75facdcfd92b6303…`, banner `5.2.10`; branch `fix/free-llm-v5.2.10`, uma fase por commit)
 
 - **Fase 1:** 5035 da Cloudflare grava `not_free=True` no resultado do probe (não gasta tentativa).
   Teste `T15V5210CloudflarePaid`.
