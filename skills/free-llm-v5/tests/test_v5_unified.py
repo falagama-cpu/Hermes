@@ -1342,5 +1342,51 @@ class T13V527ConfigWrite(Base):
         self.assertEqual(sorted(p.name for p in self.home.glob("config.yaml.bak*")), [])
 
 
+class T15V5210CloudflarePaid(Base):
+    """V5.2.10 fase 1: Cloudflare 403 code 5035 ("not available on the Workers Free plan")
+    é modelo PAGO. Até a 5.2.9 só chamava mark_not_free() e o resultado do probe não
+    levava not_free=True: _counts_as_attempt() contava como reprovação do MODELO e a rodada
+    de 19/12/2026 13:41 gastou 3 das 8 tentativas de MAIN em @cf pagos (abort exit 3)."""
+
+    BODY_5035 = ('{"errors":[{"message":"AiError: This model is not available on the '
+                 'Workers Free plan","code":5035}],"success":false}')
+
+    def probe_cf(self, status, body):
+        import io
+        import urllib.error
+        s = self.sel
+        m = next(x for x in self.pool() if x["_source"] == "cloudflare")
+        saved = (s.urllib.request.urlopen, s._resolve_key, s.config_entry)
+
+        def fake(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, status, "x", {}, io.BytesIO(body.encode()))
+        s.urllib.request.urlopen = fake
+        s._resolve_key = lambda _m: "test-key"
+        s.config_entry = lambda _m: {"model": _m["_model_id"], "provider": "custom",
+                                     "base_url": "https://x"}
+        for st in (s._LAST_PROBE, s._SOURCE_FAILS, s._ROUND_DEAD_SOURCES):
+            st.clear()
+        try:
+            ok = s.probe_ok(m)
+            return m, ok, dict(s._LAST_PROBE)
+        finally:
+            s.urllib.request.urlopen, s._resolve_key, s.config_entry = saved
+
+    def test_5035_sets_not_free_and_spends_no_attempt(self):
+        m, ok, last = self.probe_cf(403, self.BODY_5035)
+        self.assertFalse(ok)
+        self.assertTrue(last.get("not_free"))
+        self.assertEqual(last.get("reason"), "cloudflare: indisponível no Workers Free plan")
+        self.assertFalse(self.sel._counts_as_attempt())
+        self.assertIn(m["_model_id"], json.loads(self.sel.NOT_FREE_FILE.read_text()))
+        self.assertEqual(self.sel._SOURCE_FAILS.get("cloudflare", 0), 0)
+
+    def test_plain_403_still_spends_attempt(self):
+        _, ok, last = self.probe_cf(403, '{"errors":[{"message":"Forbidden","code":10000}]}')
+        self.assertFalse(ok)
+        self.assertFalse(last.get("not_free"))
+        self.assertTrue(self.sel._counts_as_attempt())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

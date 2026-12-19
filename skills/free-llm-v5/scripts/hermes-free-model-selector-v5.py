@@ -4417,6 +4417,11 @@ def warmup_model(
         # modelo PAGO para esta conta -> exclui do pool de forma persistente.
         if "Workers Free plan" in err_body or '"code":5035' in err_body:
             mark_not_free(model, "cloudflare: indisponível no Workers Free plan")
+            # V5.2.10: o RESULTADO também precisa dizer "não é free" — senão
+            # _counts_as_attempt() trata o 5035 como reprovação do modelo e gasta
+            # tentativa do papel (19/12/2026: 3 de 8 tentativas de MAIN perdidas).
+            result.update(not_free=True,
+                          reason="cloudflare: indisponível no Workers Free plan")
         # Cloudflare: 429 code 4006 "used up your daily free allocation of
         # 10,000 neurons" = cota DIÁRIA da CONTA esgotada (vale para todos os
         # modelos @cf). Não é "modelo no ar": o Hermes em runtime faria backoff
