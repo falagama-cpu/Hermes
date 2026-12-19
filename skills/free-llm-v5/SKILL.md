@@ -1,7 +1,7 @@
 ---
 name: free-llm-v5
-description: "Use when installing, running or auditing the free-LLM selector V5 (single file)."
-version: 2.6.0
+description: "Use when running or auditing the free-LLM selector V5."
+version: 2.7.0
 author: falagama-cpu
 license: MIT
 platforms: [linux, macos, windows]
@@ -60,6 +60,7 @@ do MAIN/MOA. Rollback para a seleção V5.1 original: `HERMES_V5_SELECTION=5.1`.
 - Instalar/rodar o seletor de LLMs gratuitas num perfil do Hermes.
 - Diagnosticar por que uma fonte (ex.: ChatGPT) não entrou na seleção.
 - Auditar a seleção (testes offline + golden de paridade).
+- Auditar quais modelos estão ativos no perfil (`config.yaml` + `last_run_v5.log`).
 
 ## Files
 
@@ -93,7 +94,7 @@ do MAIN/MOA. Rollback para a seleção V5.1 original: `HERMES_V5_SELECTION=5.1`.
   A trava conta a cobertura somada, mas exige a AA atual. Licença CC BY-NC 4.0
   ("Data from BenchLM.ai"); uso comercial exige licença da BenchLM.
 - `tests/test_v5_unified.py` + `tests/fixtures/pool_20261126.json` + `tests/fixtures/live_20261201.json`
-  — testes offline, sem rede (V5.2.9: 89, todos passam; a única expected failure é o defeito A1
+  — testes offline, sem rede (V5.2.10: 107, todos passam; a única expected failure é o defeito A1
   da seleção V5.1, mantida só como rollback). `T8V524Corrections` cobre B1-B4 na API real;
   `T11SourceBreaker` cobre o disjuntor (pane do Google, Gemini pagos, tudo fora do ar = exit 3);
   `T12V526Interactions` (16) cobre B2-B10 e suas interações sobre o dia real de 01/12/2026;
@@ -124,6 +125,8 @@ do MAIN/MOA. Rollback para a seleção V5.1 original: `HERMES_V5_SELECTION=5.1`.
 - `references/adding-a-source.md`, `benchmark-sources.md`, `public-publishing.md` — como adicionar
 uma fonte, fontes de benchmark avaliadas e checklist de publicação (herdados da V4, valem para a V5).
 - `references/V5_TEST_STRATEGY.md` — estratégia de testes unitários, mocks e casos críticos.
+- `references/provider-catalog-audit.md` — conferir o pool do seletor contra os catálogos ao vivo
+  de cada provedor (campos que indicam pago, divergências de ID, armadilhas por provedor).
 - `references/LIVE_V5_2_3_REPORT.md` — rodada LIVE V5.2.3 de 26/11 (bugs B1-B4); a seção
   "Status 2026-11-27" é histórica e tem errata no próprio arquivo.
 - `references/live-audit-procedure.md` — passo a passo da rodada LIVE isolada: alvo por sha,
@@ -184,7 +187,7 @@ se a fonte realmente entrou na seleção. Avise que a chave ficou no histórico 
 | `ARTIFICIAL_ANALYSIS_API_KEY` | `GET https://artificialanalysis.ai/api/v2/language/models/free`, header `x-api-key` → 200 | Sem ela (ou cache < 24h) a trava de auditoria sai com exit 4 e nada é gravado. |
 | `NOUS_API_KEY` | `GET https://inference-api.nousresearch.com/v1/models`, `Bearer` → 200 | Chave válida não garante fonte ativa: poucos modelos são free e podem reprovar no probe. |
 | `CLOUDFLARE_API_TOKEN` | `GET .../client/v4/user/tokens/verify` → `status: active` | O `result.id` dessa resposta é o ID do TOKEN, não da conta — não use como Account ID. |
-| `CLOUDFLARE_ACCOUNT_ID` | `GET .../accounts/<id>/ai/models/search?per_page=3` com o token → `success: true` | Token de Workers AI normalmente não lista `/accounts` nem `/memberships`; peça ao usuário (painel → Account ID, 32 hex, ou o trecho após `dash.cloudflare.com/` na URL). Não é segredo. Um snippet Terraform do token não contém o Account ID. Muitos `@cf/*` dão 403 no plano Free — o seletor descarta sozinho. |
+| `CLOUDFLARE_ACCOUNT_ID` | `GET .../accounts/<id>/ai/models/search?per_page=3` com o token → `success: true` | Token de Workers AI normalmente não lista `/accounts` nem `/memberships`; peça ao usuário (painel → Account ID, 32 hex, ou o trecho após `dash.cloudflare.com/` na URL). Não é segredo. Um snippet Terraform do token não contém o Account ID. Muitos `@cf/*` dão 403 no plano Free — desde a V5.2.10 os que o catálogo marca `require_workers_paid` saem no fetch, sem probe; os demais 5035 são descartados no probe sem gastar tentativa. |
 | `GOOGLE_API_KEY` | `GET https://generativelanguage.googleapis.com/v1beta/models?key=<k>` → lista | Chave válida ≠ fonte utilizável: a maioria dos Gemini de nota alta é paga (`limit 0`) ou dá 503/timeout. Sem o disjuntor (seção abaixo) isso aborta a rodada com exit 3. |
 
 Para triagem rápida de um dry-run: `grep -E "AUDITORIA|desligada|não é free|reprovado no probe|ABORTADA|RESULTADO|  → " dry.log`.
@@ -235,11 +238,49 @@ grep -n "def validate_chat_completion\|def select_moa_references\|def select_fal
   scripts/hermes-free-model-selector-v5.py
 ```
 
+Fluxo de patch (o usuário exige uma fase por vez, com OK entre fases):
+
+1. Edite no clone git `/home/fabio/Hermes/skills/free-llm-v5` numa branch própria (a cópia da
+   skill no perfil não tem `.git`). Confira antes que o sha do repo = sha das cópias instaladas.
+2. TDD: escreva a classe de teste `T<N>V<versão><Tema>` no fim de `tests/test_v5_unified.py`,
+   rode só ela (`HERMES_HOME=$TMPDIR/x python3 -m unittest tests.test_v5_unified.<Classe>`) e
+   confirme o RED antes de corrigir. Mock de fetch: `mock.patch.dict(os.environ, {chaves})` +
+   `mock.patch.object(sel, "http_json", return_value=...)`; de probe HTTP: trocar
+   `sel.urllib.request.urlopen` por função que levanta `HTTPError` com o corpo real.
+3. GREEN → suíte completa + `test_round_invariants.py` (+ `test_audit_tools.py` no clone).
+4. Valide ao vivo SÓ LEITURA quando a fase mexe em fetch/família: importe o seletor, carregue
+   as chaves do `.env` do perfil em `os.environ` e chame `fetch_<fonte>()` / `canonical_family`
+   sobre o catálogo — sem probe e sem gravar.
+5. Commit; instale nas TRÊS cópias (`<repo>`, `<perfil>/scripts/`, `<perfil>/skills/data-science/
+   free-llm-v5/scripts/` + o teste) com backup em `<perfil>/backups/free-llm-v5/<ts>/` +
+   `SHA256SUMS`; confira sha igual nas três e rode a suíte na cópia instalada. Sem push.
+6. Relate: o que mudou, RED/GREEN, contagem de testes, commit, sha, backup, próxima fase.
+
 Leia somente os intervalos retornados e os testes associados antes de editar. Para regressões de
 probe, cubra explicitamente: `finish_reason=length` com contadores de `usage`, referências
 preservadas sem prova nesta rodada, MoA sem referências e família rejeitada que não deve ser
 sondada de novo. Não reporte uma correção como concluída sem executar o teste offline relevante;
 se a rodada LIVE estiver pendente, registre-a como pendente em vez de inferir aprovação.
+
+## Diagnóstico de abort exit 3 (nenhum MAIN aprovado)
+
+1. `grep -nE "reprovado no probe|descartado sem gastar|NÃO-FREE|desligada|ABORTADA" <perfil>/model-selector/last_run_v5.log`
+   e monte a tabela tentativa → modelo → motivo (HTTP/timeout/5035). Separe falha do MODELO
+   (503, 404, timeout, 429 upstream) de recusa de PLANO (5035, `limit 0`) — só a primeira deveria
+   gastar tentativa.
+2. Procure a mesma LLM tentada duas vezes sob nomes diferentes (ex.: `z-ai/glm-5.3:free` e
+   `@cf/zai-org/glm-5.3`): teste `canonical_family` importando o seletor
+   (`importlib.util.spec_from_file_location`, com `HERMES_HOME` apontando para um dir temporário).
+   Até a V5.2.9 ele não unia `zai-org`×`z-ai` nem sufixo MoE (`-120b-a12b`, `-30b-a3b`) e o pool
+   tinha rotas flutuantes (`~…-latest`, `openrouter/free`) — a mesma LLM ocupava dois papéis.
+   Corrigido na V5.2.10 (seção abaixo); numa cópia antiga confira pelo sha256.
+3. Conte no `selector.log` as recusas recorrentes (`grep -h "Workers Free plan" | sort | uniq -c`,
+   idem `limit 0`): o mesmo modelo recusado em dezenas de rodadas é pago, não transitório.
+4. Compare o pool (`model-selector/catalog.json`) com os catálogos ao vivo — receita em
+   `references/provider-catalog-audit.md`.
+5. Rode `tests/test_v5_unified.py` com `HERMES_HOME` temporário; suíte verde não prova nada sobre
+   os itens 1-3 se não houver teste para eles. Relate e proponha patch por fase; não edite o
+   seletor nem o config sem o OK do usuário.
 
 ## Histórico B1-B4 (corrigido na V5.2.6)
 
@@ -256,6 +297,33 @@ citava testes e um flag `_preserved` que não existiam em nenhum commit. Estado 
   chamava sem argumento (`TypeError`) e esperava outro texto. Aviso e testes corrigidos na V5.2.6.
 - **B4 — defeito real:** família reprovada voltava como ref do MoA. Corrigido na V5.2.6.
 - `SELECTOR_VERSION` ficou `"5.2.3"` nos commits "V5.2.4"; identifique cópias pelo sha256.
+
+## Correções V5.2.10 (seletor `75facdcfd92b6303…`, banner `5.2.10`; branch `fix/free-llm-v5.2.10` no repo `/home/fabio/Hermes`, uma fase por commit)
+
+- **Fase 1:** 5035 da Cloudflare grava `not_free=True` no resultado do probe (não gasta tentativa).
+  Teste `T15V5210CloudflarePaid`.
+- **Fase 2:** `fetch_cloudflare` descarta `require_workers_paid` (`_cf_requires_paid`, valor vem como
+  string `"true"`) antes do probe e loga a lista; `HERMES_CF_SKIP_PAID=0` desliga. `T16…`.
+- **Fase 3:** `canonical_family` tira `~`, mapeia publisher (`_PUBLISHER_ALIASES`: `zai-org`→`z-ai`,
+  `deepseek-ai`→`deepseek`, `minimaxai`→`minimax`, `mistralai`→`mistral`, `stepfun-ai`→`stepfun`) e
+  remove só sufixo MoE final (`_SIZE_SUFFIX_RE` `-NNb-aNb`); tamanho denso (`gpt-oss-120b`×`-20b`) e
+  no meio do id ficam distintos. `fetch_openrouter` tira rotas flutuantes (`~…`, `openrouter/free`;
+  `HERMES_OR_KEEP_FLOATING=1` mantém). Rota paga vai para `_ROUND_PAID_ROUTES` (fonte, model_id) e
+  NÃO mata a família: `_alive`/`_blocked_reason` excluem só a rota, os 4 laços (MAIN, MOA,
+  fallbacks, refs) usam `_route_level_failure()`, e o laço de fallbacks conta rota paga como
+  progresso. `T17…`; uma asserção antiga de `T2Modes` mudou de string esperada (intencional).
+- **Fase 4:** seed NVIDIA (`DEFAULT_NVIDIA_FREE_MODELS`) refeita do catálogo oficial de 19/12/2026
+  (14 LLMs de chat com badge Free Endpoint e ID resolvido no `/models`, forma da API com ponto) e
+  comparada por `_nv_id_key()` (`-`, `_`, `.` equivalentes) no discovery (transiente mantido), no
+  log "fora da seed" e no modo rígido. Antes, `z-ai/glm-5-3-flash` (slug do site) nunca casava com
+  `z-ai/glm-5.3-flash` (API) e o modelo saía do pool após UM timeout. A seed não concede
+  gratuidade (isso é badge + probe). `fastino/gliner2-pii` fica fora: o `classify_modality` do
+  módulo o marca `text_chat`, mas é extrator de PII. `T18…`.
+- **Fase 5:** `SELECTOR_VERSION = "5.2.10"`, sha `75facdcf…` em `KNOWN` (`audit_copies.py`),
+  esta seção, `--dry-run` LIVE no perfil.
+- Variáveis novas: `HERMES_CF_SKIP_PAID` (padrão `1`), `HERMES_OR_KEEP_FLOATING` (padrão `0`).
+- Testes: 107 em `test_v5_unified.py` (89 → +18: T15 2, T16 3, T17 7, T18 6), invariantes e
+  `test_audit_tools.py` (19) verdes.
 
 ## Correções V5.2.9 (seletor `4ff6da765418759c…`, banner `5.2.9`)
 
@@ -366,7 +434,11 @@ do perfil pesquisa: 14 probes, 7 papéis gravados, restart do gateway concluído
   cota 429, corpo inválido), a fonte sai da re-seleção de MAIN/MOA/fallbacks/refs e o seletor segue
   com os outros provedores. Fontes com disjuntor: `HERMES_BREAKER_SOURCES` (padrão `google`).
 - Reprovação por "não é free" (Google `limit 0`, Cloudflare 5035) não conta para o disjuntor nem
-  gasta tentativa do papel (log: "não é free — descartado sem gastar tentativa").
+  gasta tentativa do papel (log: "descartado sem gastar tentativa"). Até a V5.2.9 o 5035 só
+  chamava `mark_not_free()` sem gravar `not_free=True` no resultado e gastava tentativa (log:
+  "NÃO-FREE …" seguido de "reprovado no probe (tentativa N/8)") — corrigido na V5.2.10.
+  Todo ramo que reconhece "pago" precisa gravar `not_free=True` no `result`: é o `_LAST_PROBE`
+  que `_counts_as_attempt()` e `_route_level_failure()` leem, não o `not_free.json`.
 - MOA não pode ser uma família já reprovada como MAIN na rodada.
 - V5.2.6: independentemente de `HERMES_BREAKER_SOURCES`, falta de credencial (D6) e Cloudflare
   4006 (B8) desligam a fonte na hora; só resposta HTTP nova incrementa o contador (B10).
@@ -401,6 +473,8 @@ do perfil pesquisa: 14 probes, 7 papéis gravados, restart do gateway concluído
 - **Execução real**: faça backup do `config.yaml`, rode o wrapper
   (`HERMES_HOME=... python3 <perfil>/scripts/run_model_selector_v5.py`) e compare antes/depois
   com yaml. Menos de 3 fallbacks é normal quando o pool reprova (Nous 400, Cloudflare 403 Free).
+- Para responder "quais modelos estão ativos", leia o `config.yaml` do perfil (`model.default`, `auxiliary.moa_aggregator`, `moa.presets.default.reference_models`, `fallback_providers`) e o bloco "SELEÇÃO FINAL" do `model-selector/last_run_v5.log`; não use memória da conversa nem seleções antigas sem verificação. `model-selector/state.json` só muda em rodada que gravou — numa rodada abortada (exit 3) ele e o config ficam com a última seleção gravada, que pode ser de outro dia; diga a data (`updated_at`).
+- **"Rodou?" ≠ "selecionou"**: responda com a primeira e a última linha de `last_run_v5.log` (banner+hora e RESULTADO/ABORTADA) e o `Last run`/`Dispatch` de `hermes -p <perfil> cron list` (mostra exit code e catch-up de disparo perdido). Uma rodada por dia em vez de três = máquina/gateway desligado nos horários, não defeito do seletor.
 
 ## Important
 

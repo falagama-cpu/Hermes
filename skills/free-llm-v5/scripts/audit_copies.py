@@ -60,6 +60,9 @@ KNOWN = {
         "V5.2.8 — GitHub main 469016e (sem quarentena entre rodadas; filtro por modalidades)",
     "4ff6da765418759c73e2742494c20983d8b21c2a07f99cee1e97c4e0fe97a3b0":
         "V5.2.9 — not_free.json guarda todas as recusas da rodada (council lê o arquivo)",
+    "75facdcfd92b63035d655db8d953667aae6bb1e4e7130b901d542a6c53069b9e":
+        "V5.2.10 — CF 5035 não gasta tentativa, require_workers_paid, família canônica, "
+        "rota paga ≠ família morta, seed NVIDIA por _nv_id_key",
 }
 UNKNOWN = "desconhecido — sha256 fora de KNOWN; marcadores abaixo NÃO aprovam a cópia"
 

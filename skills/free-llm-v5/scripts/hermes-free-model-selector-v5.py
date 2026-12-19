@@ -5035,7 +5035,7 @@ else:
     # score_role, choose_main, choose_moa, choose_moa_references, choose_fallbacks e
     # fallback_score: implementações da infraestrutura, que chamam as globais acima.
 
-SELECTOR_VERSION = "5.2.9"
+SELECTOR_VERSION = "5.2.10"
 
 
 def main() -> int:
