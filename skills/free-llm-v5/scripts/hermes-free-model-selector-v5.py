@@ -638,7 +638,33 @@ def canonical_family(value: Any) -> str:
     text = normalize(value)
     text = re.sub(r"^@cf/", "", text)
     text = re.sub(r"-20\d{6}$", "", text)
+    # V5.2.10: mesma LLM, grafias diferentes entre provedores.
+    #  - alias de rota flutuante da OpenRouter ("~z-ai/glm-latest") perde o "~";
+    #  - publisher com sufixo/variação ("zai-org" = "z-ai", "deepseek-ai" = "deepseek"...);
+    #  - sufixo de tamanho MoE no FIM do id ("-120b-a12b", "-30b-a3b", "-1t-a52b"): a NVIDIA e a
+    #    Cloudflare o usam, a OpenRouter não ("nemotron-3.5-super-vl"). Tamanho denso
+    #    ("gpt-oss-120b" × "gpt-oss-20b") e no MEIO do id ("gemma-4-26b-a4b-it") ficam — ali
+    #    ele distingue LLMs diferentes do mesmo publisher.
+    text = text.lstrip("~")
+    if "/" in text:
+        pub, rest = text.split("/", 1)
+        text = f"{_PUBLISHER_ALIASES.get(pub, pub)}/{rest}"
+    text = _SIZE_SUFFIX_RE.sub("", text)
     return text
+
+
+# V5.2.10: grafias do MESMO publisher entre provedores (chave = forma do provedor, valor =
+# forma canônica, a da OpenRouter).
+_PUBLISHER_ALIASES = {
+    "zai-org": "z-ai",
+    "zai": "z-ai",
+    "deepseek-ai": "deepseek",
+    "minimaxai": "minimax",
+    "mistralai": "mistral",
+    "stepfun-ai": "stepfun",
+    "meta-llama": "meta",
+}
+_SIZE_SUFFIX_RE = re.compile(r"-\d+(?:\.\d+)?[bt]-a\d+(?:\.\d+)?[bt]$")
 
 
 def family_key(model: Dict[str, Any]) -> str:
@@ -1044,6 +1070,12 @@ def fetch_openrouter() -> List[Dict[str, Any]]:
     raw_models = payload.get("data", [])
 
     result = []
+    # V5.2.10: rotas flutuantes não têm LLM fixa — alias "~pub/x-latest" (o alvo muda sem
+    # aviso) e o roteador "openrouter/free" (sorteia um modelo free a cada chamada). Podem
+    # cair na MESMA LLM de outro papel sem que a regra de família perceba. Fora do pool;
+    # HERMES_OR_KEEP_FLOATING=1 mantém.
+    keep_floating = os.environ.get("HERMES_OR_KEEP_FLOATING", "0").strip() == "1"
+    floating: List[str] = []
 
     for raw in raw_models:
         item = enrich(raw, "openrouter")
@@ -1051,8 +1083,17 @@ def fetch_openrouter() -> List[Dict[str, Any]]:
         if not pricing_zero(raw) and ":free" not in model_id(raw).lower():
             continue
 
+        mid = model_id(raw)
+        if not keep_floating and (mid.startswith("~") or mid.split(":", 1)[0] == "openrouter/free"):
+            floating.append(mid)
+            continue
+
         if base_eligible(item):
             result.append(item)
+
+    if floating:
+        logging.info("OpenRouter: %d rota(s) flutuante(s) fora do pool (sem LLM fixa): %s",
+                     len(floating), ", ".join(sorted(floating)))
 
     logging.info(
         "OpenRouter: %d modelos Free elegíveis.",
@@ -3134,6 +3175,8 @@ def _blocked_reason(model: Dict[str, Any], taken: Set[str], dead_families: Set[s
         return "família reprovada nesta rodada"
     if model.get("_source") in _ROUND_DEAD_SOURCES:
         return f"fonte {model.get('_source')} desligada nesta rodada"
+    if _route_key(model) in _ROUND_PAID_ROUTES:
+        return "rota paga neste provedor nesta rodada"
     return None
 
 
@@ -3168,8 +3211,8 @@ def select_fallbacks(initial: List[Dict[str, Any]], models: List[Dict[str, Any]]
             return
         logging.warning("FALLBACK %s falhou no probe; descartado (%s).", fb["_model_id"],
                         _LAST_PROBE.get("reason") or f"HTTP {_LAST_PROBE.get('http_status')}")
-        if _source_level_failure():
-            tried.discard(fam)  # a família pode ter outra rota numa fonte viva
+        if _source_level_failure() or _route_level_failure():
+            tried.discard(fam)  # a família pode ter outra rota numa fonte viva / free
         else:
             dead_families.add(fb["_family"])
 
@@ -3187,13 +3230,13 @@ def select_fallbacks(initial: List[Dict[str, Any]], models: List[Dict[str, Any]]
                                 profiles=vacant, prior=approved)
         if not wave:
             break
-        before = (len(tried), len(_ROUND_DEAD_SOURCES))
+        before = (len(tried), len(_ROUND_DEAD_SOURCES), len(_ROUND_PAID_ROUTES))
         for fb in wave:
             if len(approved) >= FALLBACK_COUNT or _budget_exhausted():
                 break
             attempt(fb)
-        if (len(tried), len(_ROUND_DEAD_SOURCES)) == before:
-            break  # nenhum progresso possível (defensivo: cada leva consome família ou fonte)
+        if (len(tried), len(_ROUND_DEAD_SOURCES), len(_ROUND_PAID_ROUTES)) == before:
+            break  # nenhum progresso possível (cada leva consome família, fonte ou rota paga)
     return approved
 
 
@@ -3254,7 +3297,7 @@ def select_moa_references(config: Dict[str, Any], models: List[Dict[str, Any]],
             refs.append(m)
             return
         logging.warning("MOA_REF %s (%s) falhou no probe; excluído.", m["_model_id"], origin)
-        if _source_level_failure():
+        if _source_level_failure() or _route_level_failure():
             tried.discard(fam)
         else:
             dead_families.add(m["_family"])
@@ -3759,7 +3802,7 @@ def _run_round(args: argparse.Namespace) -> int:
             else:
                 logging.warning("MAIN %s descartado sem gastar tentativa (%s).",
                                 final_main["_model_id"], _LAST_PROBE.get("reason"))
-            if not _source_level_failure():
+            if not (_source_level_failure() or _route_level_failure()):
                 dead_families.add(final_main["_family"])
             if attempt >= PROBE_MAX_ATTEMPTS:
                 break
@@ -3807,7 +3850,7 @@ def _run_round(args: argparse.Namespace) -> int:
             else:
                 logging.warning("MOA %s descartado sem gastar tentativa (%s).",
                                 final_moa["_model_id"], _LAST_PROBE.get("reason"))
-            if not _source_level_failure():
+            if not (_source_level_failure() or _route_level_failure()):
                 dead_families.add(final_moa["_family"])
             if attempt >= PROBE_MAX_ATTEMPTS:
                 break
@@ -4202,6 +4245,10 @@ _PROBE_REJECTIONS: List[Dict[str, Any]] = []
 # V5.2.3 (R1): famílias (canônicas) reprovadas em QUALQUER probe desta rodada (429, 402, 5xx,
 # timeout, conexão, 200 inválido, exceção...). V5.2.6 (B4): nenhum papel volta a usá-las.
 _ROUND_REJECTED_FAMILIES: Set[str] = set()
+# V5.2.10: ROTAS (fonte, model_id) recusadas por plano nesta rodada (Google `limit 0`,
+# Cloudflare 5035). Pago é atributo da ROTA, não da LLM: a mesma família pode ser free em
+# outro provedor (ex.: @cf/zai-org/glm-5.3 pago × z-ai/glm-5.3:free na OpenRouter).
+_ROUND_PAID_ROUTES: Set[Tuple[str, str]] = set()
 # V5.2.5: disjuntor por fonte (ver SOURCE_FAIL_LIMIT) e resultado do último probe.
 _SOURCE_FAILS: Dict[str, int] = {}
 _ROUND_DEAD_SOURCES: Set[str] = set()
@@ -4222,6 +4269,7 @@ def begin_round() -> None:
     global _ROUND_PROBES, _MOA_REFS_WARNED
     _PROBE_REJECTIONS.clear()
     _ROUND_REJECTED_FAMILIES.clear()
+    _ROUND_PAID_ROUTES.clear()
     _SOURCE_FAILS.clear()
     _ROUND_DEAD_SOURCES.clear()
     _LAST_PROBE.clear()
@@ -4270,7 +4318,18 @@ def _alive(models: List[Dict[str, Any]], dead_families: Set[str]) -> List[Dict[s
     dead = _canon_families(dead_families) | _canon_families(_ROUND_REJECTED_FAMILIES)
     return [m for m in models
             if canonical_family(m["_family"]) not in dead
-            and m.get("_source") not in _ROUND_DEAD_SOURCES]
+            and m.get("_source") not in _ROUND_DEAD_SOURCES
+            and _route_key(m) not in _ROUND_PAID_ROUTES]
+
+
+def _route_key(model: Dict[str, Any]) -> Tuple[str, str]:
+    return (str(model.get("_source") or ""), str(model.get("_model_id") or ""))
+
+
+def _route_level_failure() -> bool:
+    """V5.2.10: o último probe recusou só a ROTA (pago neste provedor/plano). A família não
+    morre: outra rota dela pode ser free."""
+    return bool(_LAST_PROBE.get("not_free"))
 
 
 # Reprovações que NÃO são do modelo: não gastam tentativa do papel.
@@ -4617,7 +4676,10 @@ def probe_ok(model: Optional[Dict[str, Any]]) -> bool:
         if _SOURCE_FAILS[src] >= SOURCE_FAIL_LIMIT:
             _kill_source(src, f"{_SOURCE_FAILS[src]} falhas reais no probe")
     if not ok:
-        if not (res.get("no_credential") or res.get("account_quota")):
+        if res.get("not_free"):
+            # V5.2.10: só a ROTA sai; a família continua viável em outro provedor.
+            _ROUND_PAID_ROUTES.add(_route_key(model))
+        elif not (res.get("no_credential") or res.get("account_quota")):
             _ROUND_REJECTED_FAMILIES.add(canonical_family(model["_family"]))
         if real or res.get("no_credential"):
             _PROBE_REJECTIONS.append({

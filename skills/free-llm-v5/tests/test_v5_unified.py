@@ -151,7 +151,8 @@ class T2Modes(Base):
     def test_canonical_family(self):
         c = self.sel.canonical_family
         self.assertEqual(c("nvidia/nemotron-3-ultra-550b-a55b-20260604"), c("nvidia/nemotron-3-ultra-550b-a55b"))
-        self.assertEqual(c("nvidia/nemotron-3-ultra-550b-a55b:free"), "nvidia/nemotron-3-ultra-550b-a55b")
+        # V5.2.10: sufixo MoE "-550b-a55b" sai da chave (NVIDIA × OpenRouter = mesma LLM)
+        self.assertEqual(c("nvidia/nemotron-3-ultra-550b-a55b:free"), "nvidia/nemotron-3-ultra")
         self.assertEqual(c("@cf/openai/gpt-oss-120b"), "openai/gpt-oss-120b")
         self.assertNotEqual(c("openai/gpt-oss-120b"), c("openai/gpt-oss-20b"))
         self.assertNotEqual(c("poolside/laguna-s-2.1"), c("poolside/laguna-xs-2.1"))
@@ -1429,6 +1430,124 @@ class T16V5210CloudflareRequirePaid(Base):
         ids = self.fetch([self.raw("@cf/zai-org/glm-5.3", "true")],
                          env={"HERMES_CF_SKIP_PAID": "0"})
         self.assertIn("@cf/zai-org/glm-5.3", ids)
+
+
+class T17V5210CanonicalFamily(Base):
+    """V5.2.10 fase 3: a mesma LLM com grafias diferentes entre provedores é UMA família.
+    Na 5.2.9 o config de 18/12/2026 gravou nemotron-3.5-super-vl em FB2 (openrouter) e FB3
+    (nvidia, sufixo -120b-a12b), e a rodada de 19/12 sondou glm-5.3 duas vezes como MAIN
+    (z-ai na OpenRouter, zai-org na Cloudflare). Rotas flutuantes da OpenRouter (aliases
+    '~...-latest' e o roteador 'openrouter/free') não têm LLM fixa e saem do pool."""
+
+    SAME = [
+        ("@cf/zai-org/glm-5.3", "z-ai/glm-5.3:free"),
+        ("zai-org/glm-5.3", "z-ai/glm-5.3-20260816"),
+        ("nvidia/nemotron-3.5-super-vl-120b-a12b", "nvidia/nemotron-3.5-super-vl:free"),
+        ("nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia/nemotron-3.5-lightning-20260807"),
+        ("nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3-ultra-550b-a55b-20260604"),
+        ("deepseek-ai/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash:free"),
+        ("minimaxai/minimax-m3.1-flash", "minimax/minimax-m3.1-flash"),
+        ("stepfun-ai/step-5", "stepfun/step-5"),
+        ("mistralai/mistral-large-4-1t-a52b", "mistral/mistral-large-4"),
+    ]
+    DIFFERENT = [
+        ("z-ai/glm-5.3", "z-ai/glm-5.3-flash"),
+        ("nvidia/nemotron-3.5-lightning", "nvidia/nemotron-3.5-super-vl"),
+        ("google/gemma-4-26b-a4b-it", "google/gemma-4-31b-it"),
+        ("recursive/flint-v1.1", "recursive/flint-v1.0"),
+        ("@cf/openai/gpt-oss-120b", "@cf/openai/gpt-oss-20b"),
+        ("@cf/qwen/qwen3.8-27b", "qwen/qwen3.8-235b"),
+    ]
+
+    def test_same_llm_collapses(self):
+        cf = self.sel.canonical_family
+        for a, b in self.SAME:
+            self.assertEqual(cf(a), cf(b), (a, b))
+
+    def test_distinct_llms_stay_distinct(self):
+        cf = self.sel.canonical_family
+        for a, b in self.DIFFERENT:
+            self.assertNotEqual(cf(a), cf(b), (a, b))
+
+    # --- rotas flutuantes da OpenRouter ----------------------------------------------------
+    @staticmethod
+    def or_raw(mid):
+        return {"id": mid, "name": mid, "context_length": 262144,
+                "pricing": {"prompt": "0", "completion": "0"},
+                "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}}
+
+    def fetch_or(self, ids, env=None):
+        import os
+        from unittest import mock
+        base = {"OPENROUTER_API_KEY": "k"}
+        base.update(env or {})
+        with mock.patch.dict(os.environ, base), \
+             mock.patch.object(self.sel, "http_json",
+                               return_value={"data": [self.or_raw(i) for i in ids]}):
+            return [m["_model_id"] for m in self.sel.fetch_openrouter()]
+
+    def test_floating_routes_dropped(self):
+        ids = self.fetch_or(["recursive/flint-v1.1:free", "~recursive/flint-latest:free",
+                             "~z-ai/glm-latest:free", "openrouter/free", "z-ai/glm-5.3:free"])
+        self.assertEqual(sorted(ids), ["recursive/flint-v1.1:free", "z-ai/glm-5.3:free"])
+
+    def test_floating_routes_opt_in(self):
+        ids = self.fetch_or(["~recursive/flint-latest:free", "openrouter/free"],
+                            env={"HERMES_OR_KEEP_FLOATING": "1"})
+        self.assertEqual(sorted(ids), ["openrouter/free", "~recursive/flint-latest:free"])
+
+    # --- rota paga não derruba a família (outra rota pode ser free) -------------------------
+    PAID = {"ok": False, "http_status": 403, "not_free": True,
+            "reason": "cloudflare: indisponível no Workers Free plan"}
+    DOWN = {"ok": False, "http_status": 503, "reason": "HTTP 503"}
+
+    def setUp(self):
+        for s in (self.sel._SOURCE_FAILS, self.sel._ROUND_DEAD_SOURCES, self.sel._LAST_PROBE,
+                  self.sel._PROBE_PASSED, self.sel._ROUND_REJECTED_FAMILIES,
+                  self.sel._ROUND_PAID_ROUTES):
+            s.clear()
+
+    def tearDown(self):
+        self.setUp()
+
+    @staticmethod
+    def routes():
+        cf = {"_model_id": "@cf/zai-org/glm-5.3", "_source": "cloudflare",
+              "_family": "@cf/zai-org/glm-5.3"}
+        orr = {"_model_id": "z-ai/glm-5.3:free", "_source": "openrouter",
+               "_family": "z-ai/glm-5.3-20260816"}
+        return cf, orr
+
+    def probe(self, model, res):
+        from unittest import mock
+        with mock.patch.object(self.sel, "warmup_model", return_value=dict(res)), \
+             mock.patch.object(self.sel, "record_reliability"):
+            return self.sel.probe_ok(model)
+
+    def test_paid_route_keeps_family_alive_on_other_route(self):
+        cf, orr = self.routes()
+        self.assertFalse(self.probe(cf, self.PAID))
+        self.assertFalse(self.sel.family_rejected(self.sel.canonical_family(orr["_family"])))
+        self.assertFalse(self.sel._counts_as_attempt())
+        alive = [m["_model_id"] for m in self.sel._alive([cf, orr], set())]
+        self.assertEqual(alive, ["z-ai/glm-5.3:free"])        # só a rota paga sai
+        self.assertIsNotNone(self.sel._blocked_reason(cf, set(), set()))
+        self.assertIsNone(self.sel._blocked_reason(orr, set(), set()))
+
+    def test_real_failure_still_kills_family_on_every_route(self):
+        cf, orr = self.routes()
+        self.assertFalse(self.probe(orr, self.DOWN))
+        self.assertEqual(self.sel._alive([cf, orr], set()), [])
+
+    def test_begin_round_clears_paid_routes(self):
+        cf, _ = self.routes()
+        self.probe(cf, self.PAID)
+        self.assertTrue(self.sel._ROUND_PAID_ROUTES)
+        self.sel.begin_round()
+        try:
+            self.assertFalse(self.sel._ROUND_PAID_ROUTES)
+        finally:
+            self.sel.end_round()
 
 
 if __name__ == "__main__":
