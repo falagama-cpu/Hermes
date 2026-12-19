@@ -1137,6 +1137,19 @@ def parse_csv(value: Optional[str]) -> Set[str]:
     }
 
 
+def _cf_requires_paid(raw: Dict[str, Any]) -> bool:
+    """V5.2.10: True quando o catálogo da Cloudflare marca o modelo com a propriedade
+    `require_workers_paid` verdadeira (valor vem como string "true"). São exatamente os
+    modelos que respondem 403/5035 no plano Free — excluídos no fetch, sem gastar probe."""
+    for prop in raw.get("properties") or []:
+        if isinstance(prop, dict) and prop.get("property_id") == "require_workers_paid":
+            value = prop.get("value")
+            if isinstance(value, bool):
+                return value
+            return str(value).strip().lower() in ("true", "1", "yes")
+    return False
+
+
 def fetch_cloudflare() -> List[Dict[str, Any]]:
     token = env_first("CLOUDFLARE_API_TOKEN")
     account = env_first("CLOUDFLARE_ACCOUNT_ID")
@@ -1203,6 +1216,10 @@ def fetch_cloudflare() -> List[Dict[str, Any]]:
         page += 1
 
     result = []
+    # V5.2.10: HERMES_CF_SKIP_PAID=0 volta a incluir os `require_workers_paid` (o probe
+    # continuaria recusando com 5035, agora sem gastar tentativa — fase 1).
+    skip_paid = os.environ.get("HERMES_CF_SKIP_PAID", "1").strip() != "0"
+    skipped_paid: List[str] = []
 
     for raw in all_models:
         # Cloudflare usa IDs como @cf/meta/llama...
@@ -1211,6 +1228,10 @@ def fetch_cloudflare() -> List[Dict[str, Any]]:
             or raw.get("id")
             or ""
         )
+
+        if skip_paid and mid.startswith("@cf/") and _cf_requires_paid(raw):
+            skipped_paid.append(mid)
+            continue
 
         task_text = " ".join(
             [
@@ -1255,6 +1276,13 @@ def fetch_cloudflare() -> List[Dict[str, Any]]:
 
         if base_eligible(item):
             result.append(item)
+
+    if skipped_paid:
+        logging.info(
+            "Cloudflare: %d modelo(s) exigem Workers Paid (require_workers_paid) — fora do pool "
+            "sem probe: %s",
+            len(skipped_paid), ", ".join(sorted(skipped_paid)),
+        )
 
     logging.info(
         "Cloudflare Workers AI: %d modelos elegíveis.",

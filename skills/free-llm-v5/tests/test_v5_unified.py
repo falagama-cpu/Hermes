@@ -1388,5 +1388,48 @@ class T15V5210CloudflarePaid(Base):
         self.assertTrue(self.sel._counts_as_attempt())
 
 
+class T16V5210CloudflareRequirePaid(Base):
+    """V5.2.10 fase 2: o catálogo da Cloudflare (`ai/models/search`) marca com a propriedade
+    `require_workers_paid: "true"` os modelos que respondem 5035 no plano Free. Esses saem
+    do pool já no fetch, sem gastar probe (19/12/2026: exatamente os 4 @cf que deram 5035)."""
+
+    @staticmethod
+    def raw(name, paid=None):
+        props = [{"property_id": "context_window", "value": "131072"}]
+        if paid is not None:
+            props.append({"property_id": "require_workers_paid", "value": paid})
+        return {"name": name, "description": "LLM", "properties": props,
+                "task": {"id": "t", "name": "Text Generation", "description": "text generation"}}
+
+    def fetch(self, models, env=None):
+        import os
+        from unittest import mock
+        base = {"CLOUDFLARE_API_TOKEN": "t", "CLOUDFLARE_ACCOUNT_ID": "a"}
+        base.update(env or {})
+        with mock.patch.dict(os.environ, base), \
+             mock.patch.object(self.sel, "http_json", return_value={"result": models}):
+            return [m["_model_id"] for m in self.sel.fetch_cloudflare()]
+
+    def test_require_workers_paid_is_dropped_before_probe(self):
+        ids = self.fetch([self.raw("@cf/zai-org/glm-5.3", "true"),
+                          self.raw("@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
+                          self.raw("@cf/openai/gpt-oss-120b", "false")])
+        self.assertNotIn("@cf/zai-org/glm-5.3", ids)
+        self.assertIn("@cf/meta/llama-3.3-70b-instruct-fp8-fast", ids)
+        self.assertIn("@cf/openai/gpt-oss-120b", ids)
+
+    def test_value_variants(self):
+        for v in ("true", "True", True, "1"):
+            self.assertTrue(self.sel._cf_requires_paid(self.raw("@cf/x/y", v)), v)
+        for v in (None, "false", False, "", "0"):
+            self.assertFalse(self.sel._cf_requires_paid(self.raw("@cf/x/y", v)), v)
+        self.assertFalse(self.sel._cf_requires_paid({"name": "@cf/x/y"}))
+
+    def test_opt_out_env_keeps_paid_models(self):
+        ids = self.fetch([self.raw("@cf/zai-org/glm-5.3", "true")],
+                         env={"HERMES_CF_SKIP_PAID": "0"})
+        self.assertIn("@cf/zai-org/glm-5.3", ids)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
